@@ -266,6 +266,12 @@ static int golden(struct sftl *fs)
 {
 	u32 sb = fs->ctx_sb, nl = 0, i, bad_meta = 0, bad_base = 0, bad_tab = 0, bad_stats = 0;
 	u32 maxruns = SFTL_TREE_MAX_LBAS * 511, na, nb, *va, *sa, *vb, *sb2;
+	const u32 *sec = sftl_geo.sec_lbas;
+	size_t stats = sec[0] * SFTL_LBA_SIZE;
+	size_t sbarr = stats + sec[1] * SFTL_LBA_SIZE;
+	size_t useq = sbarr + sec[2] * SFTL_LBA_SIZE;
+	size_t reads = useq + sec[3] * SFTL_LBA_SIZE;
+	size_t tree = SFTL_CTX_TREE_VBA * SFTL_LBA_SIZE;
 	u8 *ours = sftl_alloc(SFTL_CTX_MAX_PAGES * (SFTL_PAGE_SIZE + SFTL_META_PAGE));
 	u8 *media = sftl_alloc((size_t)SFTL_CTX_MAX_PAGES * SFTL_PAGE_SIZE);
 	u8 *ours_meta = ours ? ours + SFTL_CTX_MAX_PAGES * SFTL_PAGE_SIZE : NULL;
@@ -294,17 +300,23 @@ static int golden(struct sftl *fs)
 		if (i < nl && memcmp(m16, ours_meta + i * SFTL_META_LBA, SFTL_META_LBA))
 			bad_meta++;
 	}
-	if (memcmp(media, ours, 4 * SFTL_LBA_SIZE))
+	/* iOS can list the next context SB after the current one. */
+	if (sftl_get32(media) == 2 && sftl_get32(media + 4) == sb &&
+	    sftl_get32(media + 8) < SFTL_NUM_SB && sftl_get32(media + 8) != sb) {
+		sftl_put32(media, 1);
+		sftl_put32(media + 8, 0);
+	}
+	if (memcmp(media, ours, stats))
 		bad_base++;
-	if (memcmp(media + SFTL_PAGE_SIZE, ours + SFTL_PAGE_SIZE, SFTL_PAGE_SIZE))
+	if (memcmp(media + stats, ours + stats, sec[1] * SFTL_LBA_SIZE))
 		bad_stats++;
-	if (memcmp(media + 2 * SFTL_PAGE_SIZE, ours + 2 * SFTL_PAGE_SIZE, 8 * SFTL_NUM_SB) ||
-	    memcmp(media + 3 * SFTL_PAGE_SIZE, ours + 3 * SFTL_PAGE_SIZE, 16 * SFTL_NUM_SB) ||
-	    memcmp(media + 5 * SFTL_PAGE_SIZE, ours + 5 * SFTL_PAGE_SIZE, 4 * SFTL_NUM_SB))
+	if (memcmp(media + sbarr, ours + sbarr, 8 * SFTL_NUM_SB) ||
+	    memcmp(media + useq, ours + useq, 16 * SFTL_NUM_SB) ||
+	    memcmp(media + reads, ours + reads, 4 * SFTL_NUM_SB))
 		bad_tab++;
-	na = tree_flatten(media + 6 * SFTL_PAGE_SIZE, fs->ctx_lbas - SFTL_CTX_TREE_VBA, va, sa,
+	na = tree_flatten(media + tree, fs->ctx_lbas - SFTL_CTX_TREE_VBA, va, sa,
 			  maxruns);
-	nb = tree_flatten(ours + 6 * SFTL_PAGE_SIZE, nl - SFTL_CTX_TREE_VBA, vb, sb2, maxruns);
+	nb = tree_flatten(ours + tree, nl - SFTL_CTX_TREE_VBA, vb, sb2, maxruns);
 	sftl_info("rung6: golden: context %u LBAs on media, %u rebuilt; metadata differs on %u LBAs; base %s, statistics %s, tables %s; tree %u vs %u normalised runs%s",
 		  fs->ctx_lbas, nl, bad_meta, bad_base ? "DIFFERS" : "same",
 		  bad_stats ? "DIFFER" : "same", bad_tab ? "DIFFER" : "same", na, nb,

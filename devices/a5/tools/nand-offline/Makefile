@@ -11,11 +11,13 @@ nandtest: $(SRCS) $(wildcard $(APPLE)/*.h) ../nand-rung3/rung3.h ../nand-rung4/r
 vfltest: vfltest.c $(APPLE)/sftl_mount.c $(APPLE)/sftl_map.c $(APPLE)/sftl_format.c $(APPLE)/sftl_write.c $(APPLE)/sftl_lwvm.c $(wildcard $(APPLE)/*.h)
 	$(CC) $(CFLAGS) -o $@ vfltest.c $(APPLE)/sftl_map.c $(APPLE)/sftl_mount.c $(APPLE)/sftl_format.c $(APPLE)/sftl_write.c $(APPLE)/sftl_lwvm.c
 
-profiletest: profiletest.c $(APPLE)/sftl_mount.c $(APPLE)/sftl_map.c $(APPLE)/sftl_format.c $(APPLE)/sftl_write.c $(APPLE)/sftl_lwvm.c $(wildcard $(APPLE)/*.h)
+profiletest: profiletest.c ../nand-rung6/rung6.c ../nand-rung6/rung6.h $(APPLE)/sftl_mount.c $(APPLE)/sftl_map.c $(APPLE)/sftl_format.c $(APPLE)/sftl_write.c $(APPLE)/sftl_lwvm.c $(wildcard $(APPLE)/*.h)
 	$(CC) $(CFLAGS) -o $@ profiletest.c $(APPLE)/sftl_map.c $(APPLE)/sftl_mount.c $(APPLE)/sftl_format.c $(APPLE)/sftl_write.c $(APPLE)/sftl_lwvm.c
 
-test: vfltest
+test: vfltest nandtest profiletest
 	./vfltest
+	./profiletest
+	python3 test_dump_input.py
 
 clean:
 	rm -f nandtest vfltest profiletest

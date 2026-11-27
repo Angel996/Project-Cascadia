@@ -43,9 +43,10 @@ device's four VFL banks were also read-only captured and passed the same
 `sftl_load_vfl()` path; those device-specific captures are kept outside Git.
 
 `profiletest` checks both supported PPN geometries across all dense bank widths,
-the last page and superblock boundaries, plus LwVM chunk translation and the
-captured iOS primary/backup headers. It takes the four-LBA captures as files;
-the backup file must contain the LBA 4094 capture at byte offset 4096:
+the last page, superblock boundaries, and rebuilt context sections. With two
+capture files it additionally tests LwVM chunk translation and the iOS
+primary/backup headers. The second file must contain the LBA 4095 backup
+header at byte offset 4096:
 
     make profiletest
     ./profiletest /path/to/disk-0-4.bin /path/to/disk-4094-4.bin
