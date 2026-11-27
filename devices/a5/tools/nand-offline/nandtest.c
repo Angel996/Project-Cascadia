@@ -164,6 +164,8 @@ static int dev_read(void *hw, unsigned int bank, unsigned int block, unsigned in
 		off_t off;
 
 		if (!sg) {
+			if (slc && !reference)
+				return -EIO;
 			sg = seg_find(d->seg[bus][cau], d->nseg[bus][cau], block);
 			if (slc) {
 				mp = slc_to_mlc(page);
