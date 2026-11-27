@@ -652,14 +652,12 @@ static int read_params(const struct ppn_bus *b, u8 *buf)
 	return ret;
 }
 
-static int check_params(struct apple_ppn *p, const u8 *buf)
+static int check_params(struct device *dev, const u8 *buf, struct apple_ppn_geo *g)
 {
-	struct apple_ppn_geo *g = &p->geo;
-
-	if (memcmp(buf, "PPN Device Info", 15) ||
+	if (memcmp(buf, "PPN Device Info", 16) ||
 	    get_unaligned_le32(buf + 0x10) != NCAU ||
 	    get_unaligned_le32(buf + 0x34) != SFTL_PAGE_SIZE + SFTL_META_PAGE) {
-		dev_err(p->dev, "unexpected device parameters: %*ph\n", 64, buf);
+		dev_err(dev, "unexpected device parameters: %*ph\n", 64, buf);
 		return -ENODEV;
 	}
 	g->blocks = get_unaligned_le32(buf + 0x18);
@@ -668,23 +666,24 @@ static int check_params(struct apple_ppn *p, const u8 *buf)
 	g->cau_bits = get_unaligned_le32(buf + 0x14);
 	g->block_bits = get_unaligned_le32(buf + 0x1c);
 	g->page_bits = get_unaligned_le32(buf + 0x28);
-	/* sane field widths: the row, SLC bit included, fits in 32 bits */
-	if (!g->blocks || !g->mlc_pages || !g->slc_pages ||
-	    g->blocks > BIT(g->block_bits) || g->mlc_pages > BIT(g->page_bits) ||
-	    NCAU > BIT(g->cau_bits) ||
+	/* Bound each width before adding widths or using them in shifts. */
+	if (g->page_bits >= 32 || g->block_bits >= 32 || g->cau_bits >= 32 ||
 	    g->page_bits + g->block_bits + g->cau_bits >= 32 ||
-	    DIV_ROUND_UP(g->blocks, 8) > BBT_MAX_BYTES) {
-		dev_err(p->dev, "device parameters out of range: %*ph\n", 64, buf);
+	    !g->blocks || g->blocks > BBT_MAX_BYTES * 8 ||
+	    !g->mlc_pages || !g->slc_pages || g->slc_pages > g->mlc_pages ||
+	    g->blocks > BIT(g->block_bits) || g->mlc_pages > BIT(g->page_bits) ||
+	    NCAU > BIT(g->cau_bits)) {
+		dev_err(dev, "device parameters out of range: %*ph\n", 64, buf);
 		return -ENODEV;
 	}
-	g->reference = g->blocks == SFTL_BLOCKS && g->mlc_pages == SFTL_MLC_PAGES &&
-		       g->slc_pages == SFTL_SLC_PAGES && g->page_bits == 8 &&
-		       g->block_bits == 11 && g->cau_bits == 4;
-	if (!g->reference)
-		dev_info(p->dev, "package geometry %u blocks x %u pages (SLC %u), row bits page %u block %u cau %u: not the reference package\n",
-			 g->blocks, g->mlc_pages, g->slc_pages, g->page_bits,
-			 g->block_bits, g->cau_bits);
 	return 0;
+}
+
+static bool same_geometry(const struct apple_ppn_geo *a, const struct apple_ppn_geo *b)
+{
+	return a->blocks == b->blocks && a->mlc_pages == b->mlc_pages &&
+	       a->slc_pages == b->slc_pages && a->page_bits == b->page_bits &&
+	       a->block_bits == b->block_bits && a->cau_bits == b->cau_bits;
 }
 
 /*
@@ -695,7 +694,8 @@ static int check_params(struct apple_ppn *p, const u8 *buf)
 static int ppn_bringup(struct apple_ppn *p)
 {
 	u8 *buf;
-	u8 fw[16], id[8];
+	u8 fw[16], id[8] = {};
+	struct apple_ppn_geo geo = {};
 	unsigned int bbt_bytes;
 	unsigned int n, c;
 	int ret;
@@ -730,13 +730,27 @@ static int ppn_bringup(struct apple_ppn *p)
 			ret = ret ? ret : -ENODEV;
 			goto out;
 		}
+		dev_info(p->dev, "bus %u: PPN read ID %8ph\n", n, id);
 	}
+	for (n = 0; n < NBUS; n++) {
+		struct apple_ppn_geo params = {};
 
-	ret = read_params(&p->bus[0], buf);
-	if (!ret)
-		ret = check_params(p, buf);
-	if (ret)
-		goto out;
+		ret = read_params(&p->bus[n], buf);
+		if (!ret)
+			ret = check_params(p->dev, buf, &params);
+		if (ret)
+			goto out;
+		if (n == 0)
+			geo = params;
+		else if (!same_geometry(&geo, &params)) {
+			dev_err(p->dev, "bus %u: mismatched PPN geometry\n", n);
+			ret = -ENODEV;
+			goto out;
+		}
+	}
+	dev_info(p->dev, "geometry %u blocks x %u MLC pages (SLC %u), row bits %u/%u/%u\n",
+		 geo.blocks, geo.mlc_pages, geo.slc_pages, geo.page_bits,
+		 geo.block_bits, geo.cau_bits);
 
 	for (n = 0; n < NBUS; n++) {
 		ret = set_feature(&p->bus[n], FEAT_POWER_STATE, POWER_STATE_ASYNC);
@@ -751,34 +765,34 @@ static int ppn_bringup(struct apple_ppn *p)
 		wr(&p->bus[n], C_IF_CTRL, IF_CTRL_TIMING);
 	}
 
-	ret = get_feature(&p->bus[0], FEAT_FIRMWARE, fw, sizeof(fw));
-	if (ret)
-		goto out;
-	memcpy(p->geo.firmware, fw, 16);
-	p->geo.firmware[16] = 0;
-	if (memcmp(fw, "040472P_HYNIX_B_", 16))
-		p->geo.reference = false;
-	/*
-	 * Writable: the reference package, or a package whose FTL layout has
-	 * been read off its own media and checked offline (030800P, 2088 x 128:
-	 * spec dump 2026-11-21, nand-offline read/write/fault/LwVM tests).
-	 */
-	p->geo.supported = p->geo.reference ||
-		(!memcmp(fw, "030800P\0\0\0\0\0\0\0\0\0", 16) && p->geo.blocks == 2088 &&
-		 p->geo.mlc_pages == 128 && p->geo.slc_pages == 64 && p->geo.page_bits == 7 &&
-		 p->geo.block_bits == 12 && p->geo.cau_bits == 1);
-	if (!p->geo.supported && allow_write) {
-		dev_err(p->dev, "package %16pE is not a supported one: refusing allow_write\n", fw);
+	for (n = 0; n < NBUS; n++) {
+		ret = get_feature(&p->bus[n], FEAT_FIRMWARE, fw, sizeof(fw));
+		if (ret)
+			goto out;
+		dev_info(p->dev, "bus %u: package firmware %16pE\n", n, fw);
+		if (n == 0)
+			memcpy(geo.firmware, fw, sizeof(fw));
+		else if (memcmp(geo.firmware, fw, sizeof(fw))) {
+			dev_err(p->dev, "bus %u: mismatched PPN firmware\n", n);
+			ret = -ENODEV;
+			goto out;
+		}
+	}
+	geo.reference = !memcmp(geo.firmware, "040472P_HYNIX_B_", 16) &&
+		geo.blocks == 1064 && geo.mlc_pages == 256 && geo.slc_pages == 128 &&
+		geo.page_bits == 8 && geo.block_bits == 11 && geo.cau_bits == 4;
+	geo.supported = geo.reference ||
+		(!memcmp(geo.firmware, "030800P\0\0\0\0\0\0\0\0\0", 16) &&
+		 geo.blocks == 2088 && geo.mlc_pages == 128 && geo.slc_pages == 64 &&
+		 geo.page_bits == 7 && geo.block_bits == 12 && geo.cau_bits == 1);
+	if (!geo.supported && allow_write) {
+		dev_err(p->dev, "unknown PPN package: refusing allow_write\n");
 		ret = -ENODEV;
 		goto out;
 	}
-	if (!p->geo.supported)
-		dev_warn(p->dev, "package firmware %16pE: unsupported, read-only\n", fw);
-	else if (!p->geo.reference)
-		dev_info(p->dev, "package firmware %16pE: supported (not the reference package)\n", fw);
 
 	/* The bad-block tables are not used, but are always read here. */
-	bbt_bytes = DIV_ROUND_UP(p->geo.blocks, 8);
+	bbt_bytes = DIV_ROUND_UP(geo.blocks, 8);
 	for (n = 0; n < NBUS; n++) {
 		for (c = 0; c < NCAU; c++) {
 			ret = get_feature(&p->bus[n], FEAT_BAD_BLOCK | c << 8, buf, bbt_bytes);
@@ -788,6 +802,15 @@ static int ppn_bringup(struct apple_ppn *p)
 			}
 		}
 	}
+	/* Recovery may reinitialize the buses, but the published layout is fixed. */
+	if (!p->geo.blocks)
+		p->geo = geo;
+	else if (!same_geometry(&p->geo, &geo) ||
+		 memcmp(p->geo.firmware, geo.firmware, sizeof(geo.firmware))) {
+		dev_err(p->dev, "PPN package changed after probe\n");
+		ret = -ENODEV;
+	}
+
 out:
 	kfree(buf);
 	return ret;
@@ -1047,7 +1070,11 @@ EXPORT_SYMBOL_GPL(apple_ppn_program);
 
 bool apple_ppn_write_allowed(struct apple_ppn *p)
 {
+	#ifdef SFTL_NO_WRITE
+	return false;
+#else
 	return allow_write && p->geo.supported;
+#endif
 }
 EXPORT_SYMBOL_GPL(apple_ppn_write_allowed);
 
@@ -1117,7 +1144,7 @@ static int apple_ppn_probe(struct platform_device *pdev)
 	mutex_unlock(&ppn_global_lock);
 	platform_set_drvdata(pdev, p);
 	dev_info(dev, "PPN controller ready (PIO%s)\n",
-		 allow_write ? ", program/erase enabled" : ", read-only");
+		 apple_ppn_write_allowed(p) ? ", program/erase enabled" : ", read-only");
 	return 0;
 }
 
