@@ -558,12 +558,17 @@ static void golden_context(struct sftl *fs)
 
 static const u32 expected_tree_runs = 13026;
 
+static bool same_useq(const struct sftl_useq *a, const struct sftl_useq *b)
+{
+	return a->min == b->min && a->max == b->max && a->avg == b->avg && a->count == b->count;
+}
+
 /* Every closed SB: compare its BTOC with one rebuilt from page metadata. */
 static void golden_btoc_and_stats(struct sftl *fs, int *closed_out)
 {
 	u32 sb;
 	int closed = 0, flag8 = 0, flag16 = 0, flag9 = 0, flag_other = 0;
-	int btoc_ok = 0, btoc_bad = 0, useq_bad = 0, short_sb = 0, valid_bad = 0;
+	int btoc_ok = 0, btoc_bad = 0, useq_bad = 0, short_sb = 0, valid_bad = 0, newer = 0;
 	int user_diff_sbs = 0, user_diff_ents = 0, nb_choice_diff = 0, multi_pad = 0;
 	long deletes = 0, pads = 0;
 	static u8 img[2 * SFTL_PAGE_SIZE], rebuilt[2 * SFTL_PAGE_SIZE];
@@ -668,12 +673,16 @@ static void golden_btoc_and_stats(struct sftl *fs, int *closed_out)
 		}
 		if (total != cap - nb)
 			short_sb++;
+		/* A reused SB's on-media BTOC belongs to replay, not this context. */
+		if (fs->probe[sb].first_weave > fs->ctx_weave) {
+			newer++;
+			continue;
+		}
 		{
 			struct sftl_useq u;
 
 			sftl_summarize_useq(img, i, &u);
-			if (u.min != fs->useq[sb].min || u.max != fs->useq[sb].max ||
-			    u.avg != fs->useq[sb].avg || u.count != fs->useq[sb].count) {
+			if (!same_useq(&u, &fs->useq[sb])) {
 				if (useq_bad < 5)
 					printf("  useq sb %u differs: ours %u/%u/%u/%u dump %u/%u/%u/%u\n",
 					       sb, u.min, u.max, u.avg, u.count,
@@ -696,7 +705,8 @@ static void golden_btoc_and_stats(struct sftl *fs, int *closed_out)
 	}
 	CHECK(!btoc_bad, "golden BTOC: %d identical, %d differ only in user fields (%d entries), %d differ otherwise",
 	      btoc_ok, user_diff_sbs, user_diff_ents, btoc_bad);
-	CHECK(!useq_bad, "user sequence summaries match on all closed SBs (%d differ)", useq_bad);
+	CHECK(!useq_bad, "user sequence summaries match on context-age closed SBs (%d differ, %d newer)",
+	      useq_bad, newer);
 	if (reference)
 		CHECK(deletes == 339 && pads == 32, "tokens DELETE=%ld PAD=%ld (want 339/32)", deletes, pads);
 	else
@@ -705,6 +715,38 @@ static void golden_btoc_and_stats(struct sftl *fs, int *closed_out)
 	printf("  note closed SBs with entry total != capacity - nb: %d (iOS always fills)\n", short_sb);
 	printf("  note PAD entries with count > 1: %d\n", multi_pad);
 	printf("  note SBs where iOS chose nb 8 while the entries fit in 4: %d\n", nb_choice_diff);
+}
+
+/* The writer must pick up the live summaries for SBs closed since the context. */
+static void check_newer_closed_summaries(struct sftl *fs)
+{
+	u8 *img = malloc(2 * SFTL_PAGE_SIZE);
+	u32 sb, checked = 0, bad = 0;
+
+	assert(img);
+	for (sb = 0; sb < SFTL_NUM_SB; sb++) {
+		struct sftl_useq expected;
+		u8 last[SFTL_META_LBA];
+		u32 nb, entries;
+
+		if (fs->probe[sb].first_weave <= fs->ctx_weave || !sftl_sb_closed(fs, sb, last))
+			continue;
+		checked++;
+		if (sftl_read_btoc(fs, sb, &nb, img)) {
+			bad++;
+			continue;
+		}
+		for (entries = 0; entries < nb * SFTL_LBA_SIZE / 16; entries++)
+			if (!sftl_get32(img + 16 * entries + 12))
+				break;
+		sftl_summarize_useq(img, entries, &expected);
+		if (fs->rec[sb].type != SFTL_SB_CLOSED || fs->rec[sb].btoc_flags != last[1] ||
+		    !same_useq(&expected, &fs->useq[sb]))
+			bad++;
+	}
+	CHECK(!bad, "writer refreshes flags and summaries on all %u newer closed SBs (%u differ)",
+	      checked, bad);
+	free(img);
 }
 
 static void check_valid_counts(struct sftl *fs)
@@ -1121,6 +1163,7 @@ static void writer_tests(struct device *d, const char *dir)
 	CHECK(!ret, "writer start (%d)", ret);
 	if (ret)
 		return;
+	check_newer_closed_summaries(fs);
 
 	u32 mapped_before = sftl_map_count_mapped(&fs->map, fs->total_lbas);
 	u32 weave_before = (u32)fs->next_weave;
