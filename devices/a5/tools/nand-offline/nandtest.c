@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <sys/stat.h>
 
 #include "sftl.h"
 #include "sftl_port.h"
@@ -28,6 +29,7 @@
 #include "recover.h"
 
 #define RAW_PAGE 16448
+#define DUMP_READ_FAILED 0xee
 #define OVERLAY_PAGES (1u << 20)
 
 static int checks_failed;
@@ -134,6 +136,7 @@ static int dev_read(void *hw, unsigned int bank, unsigned int block, unsigned in
 	unsigned int bus = bank & 1, cau = bank >> 1;
 	struct block_overlay *ov = d->ov[bank][block];
 	u8 raw[RAW_PAGE], st;
+	bool slc_fallback = false;
 
 	d->reads++;
 	if (ov && !slc) {
@@ -162,8 +165,10 @@ static int dev_read(void *hw, unsigned int bank, unsigned int block, unsigned in
 
 		if (!sg) {
 			sg = seg_find(d->seg[bus][cau], d->nseg[bus][cau], block);
-			if (slc)
+			if (slc) {
 				mp = slc_to_mlc(page);
+				slc_fallback = true;
+			}
 		}
 		if (!sg)
 			return -EIO;
@@ -173,8 +178,10 @@ static int dev_read(void *hw, unsigned int bank, unsigned int block, unsigned in
 		if (pread(sg->st, &st, 1, off) != 1)
 			return -EIO;
 	}
+	if (st == DUMP_READ_FAILED)
+		return -EIO;
 	raw_to_data_meta(raw, data, meta);
-	if (slc && st == 0x61)
+	if (slc_fallback && st == 0x61)
 		st = SFTL_ST_OK;
 	*status = st;
 	return 0;
@@ -284,43 +291,112 @@ static const struct sftl_ops dev_ops = {
 	.program = dev_program,
 };
 
-/* Every bus{B}-cau{C}.b{FIRST}.bin (+ .st) in dir; pages per block from the size. */
+/* Every bus{B}-cau{C}.b{FIRST}.bin (+ .st) in dir. */
 static int dev_scan(const char *dir, struct dump_seg segs[2][2][MAX_SEGS],
-		    unsigned int nseg[2][2], unsigned int pages)
+		    unsigned int nseg[2][2], unsigned int pages, bool optional)
 {
 	DIR *dd = opendir(dir);
 	struct dirent *e;
 	char path[1024];
 
-	if (!dd)
+	if (!dd) {
+		if (optional && errno == ENOENT)
+			return 0;
+		perror(dir);
 		return -1;
+	}
 	while ((e = readdir(dd))) {
 		unsigned int b, c, first;
-		char tail[8];
 		struct dump_seg *sg;
-		off_t len;
+		struct stat raw, status;
+		const off_t block_bytes = (off_t)RAW_PAGE * pages;
+		int name_len = 0;
 
-		if (sscanf(e->d_name, "bus%u-cau%u.b%u.bi%1s", &b, &c, &first, tail) != 4 ||
-		    strcmp(tail, "n") || b > 1 || c > 1 || nseg[b][c] == MAX_SEGS ||
-		    strlen(e->d_name) < 4 || strcmp(e->d_name + strlen(e->d_name) - 4, ".bin"))
+		if (sscanf(e->d_name, "bus%u-cau%u.b%u.bin%n", &b, &c, &first, &name_len) != 3 ||
+		    !name_len || e->d_name[name_len])
 			continue;
+		if (b >= 2 || c >= 2 || nseg[b][c] == MAX_SEGS || first >= SFTL_BLOCKS) {
+			fprintf(stderr, "%s/%s: invalid dump segment address or count\n", dir, e->d_name);
+			goto fail;
+		}
 		sg = &segs[b][c][nseg[b][c]++];
 		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-		sg->fd = open(path, O_RDONLY);
+		sg->fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 		snprintf(path, sizeof(path), "%s/%s.st", dir, e->d_name);
-		sg->st = open(path, O_RDONLY);
-		if (sg->fd < 0 || sg->st < 0) {
-			perror(path);
-			closedir(dd);
-			return -1;
+		sg->st = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		if (sg->fd < 0 || sg->st < 0 || fstat(sg->fd, &raw) || fstat(sg->st, &status) ||
+		    !S_ISREG(raw.st_mode) || !S_ISREG(status.st_mode) ||
+		    raw.st_size <= 0 || raw.st_size % block_bytes ||
+		    raw.st_size / block_bytes > SFTL_BLOCKS - first ||
+		    status.st_size != raw.st_size / RAW_PAGE) {
+			fprintf(stderr, "%s/%s: invalid data or status length\n", dir, e->d_name);
+			goto fail;
 		}
-		len = lseek(sg->fd, 0, SEEK_END);
 		sg->first = first;
 		sg->pages = pages;
-		sg->n = (unsigned int)(len / ((off_t)RAW_PAGE * pages));
+		sg->n = raw.st_size / block_bytes;
 	}
 	closedir(dd);
 	return 0;
+fail:
+	closedir(dd);
+	return -1;
+}
+
+static int dev_coverage(const char *dir, const struct dump_seg *seg, unsigned int n,
+			unsigned int bus, unsigned int cau, bool slc)
+{
+	bool seen[SFTL_MAX_BLOCKS] = { false };
+	unsigned int i, block;
+
+	for (i = 0; i < n; i++)
+		for (block = seg[i].first; block < seg[i].first + seg[i].n; block++) {
+			if (seen[block]) {
+				fprintf(stderr, "%s: bus %u cau %u overlaps at block %u\n",
+					dir, bus, cau, block);
+				return -1;
+			}
+			seen[block] = true;
+		}
+	for (block = 0; block < SFTL_BLOCKS; block++) {
+		bool required = !slc || (!reference &&
+				(block == sftl_geo.vfl_a || block == sftl_geo.vfl_b));
+
+		if (required && !seen[block]) {
+			fprintf(stderr, "%s: bus %u cau %u missing block %u\n",
+				dir, bus, cau, block);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static void dev_close(struct device *d)
+{
+	unsigned int b, c, bank, block, i;
+
+	for (b = 0; b < 2; b++)
+		for (c = 0; c < 2; c++) {
+			for (i = 0; i < d->nseg[b][c]; i++) {
+				close(d->seg[b][c][i].fd);
+				close(d->seg[b][c][i].st);
+			}
+			for (i = 0; i < d->nslc[b][c]; i++) {
+				close(d->slc[b][c][i].fd);
+				close(d->slc[b][c][i].st);
+			}
+		}
+	for (bank = 0; bank < SFTL_BANKS; bank++)
+		for (block = 0; block < SFTL_BLOCKS; block++) {
+			struct block_overlay *ov = d->ov[bank][block];
+
+			if (!ov)
+				continue;
+			for (i = 0; i < SFTL_MLC_PAGES; i++)
+				free(ov->pages[i]);
+			free(ov);
+		}
+	free(d);
 }
 
 static int dev_open(struct device *d, const char *dir)
@@ -333,22 +409,16 @@ static int dev_open(struct device *d, const char *dir)
 	d->fail_prog_type = -1;
 	d->fail_erase_nth = -1;
 	d->fail_erase_all = false;
-	if (dev_scan(dir, d->seg, d->nseg, SFTL_MLC_PAGES))
+	if (dev_scan(dir, d->seg, d->nseg, SFTL_MLC_PAGES, false))
 		return -1;
 	snprintf(path, sizeof(path), "%s/slc", dir);
-	dev_scan(path, d->slc, d->nslc, SFTL_SLC_PAGES);	/* optional */
+	if (dev_scan(path, d->slc, d->nslc, SFTL_SLC_PAGES, reference))
+		return -1;
 	for (b = 0; b < 2; b++)
-		for (c = 0; c < 2; c++) {
-			unsigned int i, have = 0;
-
-			for (i = 0; i < d->nseg[b][c]; i++)
-				have += d->seg[b][c][i].n;
-			if (have < SFTL_BLOCKS) {
-				fprintf(stderr, "%s: bus %d cau %d has %u of %u blocks\n",
-					dir, b, c, have, SFTL_BLOCKS);
+		for (c = 0; c < 2; c++)
+			if (dev_coverage(dir, d->seg[b][c], d->nseg[b][c], b, c, false) ||
+			    dev_coverage(path, d->slc[b][c], d->nslc[b][c], b, c, true))
 				return -1;
-			}
-		}
 	return 0;
 }
 
@@ -714,24 +784,32 @@ static void lwvm_check(struct sftl *fs)
 }
 
 /* A saved 3-volume header (the I1/L0/L5r sets) must parse. */
+static bool header_read(const char *prefix, unsigned int lba, u8 *buf)
+{
+	char path[1024];
+	struct stat st;
+	int fd;
+	bool ok;
+
+	snprintf(path, sizeof(path), "%s.header-%u.bin", prefix, lba);
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	ok = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+	     st.st_size == SFTL_LBA_SIZE && read(fd, buf, SFTL_LBA_SIZE) == SFTL_LBA_SIZE;
+	if (fd >= 0)
+		close(fd);
+	CHECK(ok, "saved header %s is readable and 4096 bytes", path);
+	return ok;
+}
+
 static void header_check(const char *prefix)
 {
 	static u8 a[SFTL_LBA_SIZE], b[SFTL_LBA_SIZE];
 	struct sftl_lwvm lv;
-	char path[1024];
-	int fd, ret;
+	int ret;
 	u32 i;
 
-	snprintf(path, sizeof(path), "%s.header-0.bin", prefix);
-	fd = open(path, O_RDONLY);
-	if (fd < 0 || read(fd, a, SFTL_LBA_SIZE) != SFTL_LBA_SIZE)
+	if (!header_read(prefix, 0, a) || !header_read(prefix, 4095, b))
 		return;
-	close(fd);
-	snprintf(path, sizeof(path), "%s.header-4095.bin", prefix);
-	fd = open(path, O_RDONLY);
-	if (fd < 0 || read(fd, b, SFTL_LBA_SIZE) != SFTL_LBA_SIZE)
-		return;
-	close(fd);
 	ret = sftl_lwvm_parse(a, b, &lv);
 	CHECK(!ret, "saved header %s parses (%d)", prefix, ret);
 	if (ret)
@@ -778,9 +856,16 @@ struct fault_case {
 static struct sftl *fault_mount(struct device *d)
 {
 	struct sftl *fs = calloc(1, sizeof(*fs));
+	int ret = sftl_init(fs, &dev_ops, d);
 
-	if (sftl_init(fs, &dev_ops, d) || sftl_mount(fs)) {
-		printf("  mount failed\n");
+	if (!ret) {
+		ret = sftl_mount(fs);
+		if (ret)
+			sftl_exit(fs);
+	}
+	if (ret) {
+		CHECK(0, "mount failed (%d)", ret);
+		free(fs);
 		return NULL;
 	}
 	return fs;
@@ -797,11 +882,13 @@ static void fault_case_run(const char *dir, const struct fault_case *c, unsigned
 	int ret = 0, rbad = 0;
 
 	printf("-- %s\n", c->name);
-	if (dev_open(d, dir))
-		return;
+	if (dev_open(d, dir)) {
+		CHECK(0, "opening dump for fault case");
+		goto close;
+	}
 	fs = fault_mount(d);
 	if (!fs)
-		return;
+		goto close;
 	for (b = 0; b < SFTL_BANKS; b++)
 		d->usage[b] = fs->usage[b];
 	d->writes_enabled = true;
@@ -847,7 +934,7 @@ static void fault_case_run(const char *dir, const struct fault_case *c, unsigned
 
 	fs = fault_mount(d);
 	if (!fs)
-		return;
+		goto close;
 	rbad = 0;
 	for (lba = base; lba < base + n; lba++) {
 		pattern(want, lba, nr);
@@ -875,7 +962,8 @@ static void fault_case_run(const char *dir, const struct fault_case *c, unsigned
 	}
 	sftl_exit(fs);
 	free(fs);
-	free(d);
+close:
+	dev_close(d);
 }
 
 /*
@@ -895,11 +983,13 @@ static void incident_test(const char *dir)
 	int ret = 0, rbad = 0;
 
 	printf("-- torn page, every erase failing, no commit, then recovery\n");
-	if (dev_open(d, dir))
-		return;
+	if (dev_open(d, dir)) {
+		CHECK(0, "opening dump for recovery incident");
+		goto close;
+	}
 	fs = fault_mount(d);
 	if (!fs)
-		return;
+		goto close;
 	for (b = 0; b < SFTL_BANKS; b++)
 		d->usage[b] = fs->usage[b];
 	d->writes_enabled = true;
@@ -931,7 +1021,7 @@ static void incident_test(const char *dir)
 
 	fs = fault_mount(d);
 	if (!fs)
-		return;
+		goto close;
 	for (b = 0; b < SFTL_BANKS; b++)
 		d->usage[b] = fs->usage[b];
 	CHECK(fs->replay_applied >= n && ((fs->torn[torn_sb / 8] >> (torn_sb % 8)) & 1),
@@ -948,7 +1038,7 @@ static void incident_test(const char *dir)
 
 	fs = fault_mount(d);
 	if (!fs)
-		return;
+		goto close;
 	for (lba = base; lba < base + n; lba++) {
 		pattern(want, lba, 9);
 		if (sftl_read_lba(fs, lba, buf, NULL) || memcmp(buf, want, sizeof(buf)))
@@ -968,8 +1058,9 @@ static void incident_test(const char *dir)
 	      fs->rec[torn_sb].type, fs->rec[torn_sb].valid);
 	sftl_exit(fs);
 	free(fs);
+close:
 	free(src);
-	free(d);
+	dev_close(d);
 }
 
 static void fault_tests(const char *dir)
@@ -1221,7 +1312,7 @@ int main(int argc, char **argv)
 	bool do_write = false;
 
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s <dump-dir> [--write | --rung3 | --rung4 | --rung5 | --rung6 | --rung7]\n", argv[0]);
+		fprintf(stderr, "usage: %s <dump-dir> [--check-input | --write [header-prefix] | --faults | --recover | --lwvm FROM TO | --rung3..--rung7]\n", argv[0]);
 		return 2;
 	}
 	if (argc > 2 && !strcmp(argv[2], "--write"))
@@ -1243,8 +1334,14 @@ int main(int argc, char **argv)
 		       sftl_geo.name, SFTL_NUM_SB, SFTL_LBAS_PER_SB, SFTL_CTX_TREE_VBA, SFTL_TREE_LBAS);
 	}
 	d = malloc(sizeof(*d));
-	if (dev_open(d, argv[1]))
+	if (dev_open(d, argv[1])) {
+		dev_close(d);
 		return 1;
+	}
+	if (argc > 2 && !strcmp(argv[2], "--check-input")) {
+		CHECK(1, "dump data and status coverage valid");
+		goto done;
+	}
 	if (argc > 2 && !strcmp(argv[2], "--faults")) {
 		fault_tests(argv[1]);
 		goto done;
@@ -1551,6 +1648,7 @@ int main(int argc, char **argv)
 		writer_tests(d, argv[1]);
 
 done:
+	dev_close(d);
 	printf("\n%d checks passed, %d failed\n", checks_passed, checks_failed);
 	return checks_failed ? 1 : 0;
 }
