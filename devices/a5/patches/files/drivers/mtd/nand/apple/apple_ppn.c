@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
 #include "apple_ppn.h"
@@ -179,12 +180,15 @@ struct ppn_bus {
 	u32 if_ctrl;			/* what a software reset writes back */
 };
 
+#define BBT_MAX_BYTES		512u
+
 struct apple_ppn {
 	struct device *dev;
 	struct ppn_bus bus[NBUS];
 	struct mutex lock;
 	bool gone;
 	struct apple_ppn_geo geo;	/* from the device parameters at bring-up */
+	u8 bad_block_bitmap[NBUS * NCAU * BBT_MAX_BYTES];
 };
 
 /*
@@ -193,8 +197,6 @@ struct apple_ppn {
  * 1064 x 256) and 030800P (2088 x 128); any other probes read-only, and the
  * FTL mounts only a package it has a profile for.
  */
-#define BBT_MAX_BYTES		512u
-
 static struct apple_ppn *ppn_singleton;
 static DEFINE_MUTEX(ppn_global_lock);
 
@@ -791,7 +793,7 @@ static int ppn_bringup(struct apple_ppn *p)
 		goto out;
 	}
 
-	/* The bad-block tables are not used, but are always read here. */
+	/* Retain the probe's package bitmap in bank order for raw captures. */
 	bbt_bytes = DIV_ROUND_UP(geo.blocks, 8);
 	for (n = 0; n < NBUS; n++) {
 		for (c = 0; c < NCAU; c++) {
@@ -800,6 +802,9 @@ static int ppn_bringup(struct apple_ppn *p)
 				dev_err(p->dev, "bus %u cau %u: bad-block table: %d\n", n, c, ret);
 				goto out;
 			}
+			if (!p->geo.blocks)
+				memcpy(p->bad_block_bitmap + (c * NBUS + n) * bbt_bytes,
+				       buf, bbt_bytes);
 		}
 	}
 	/* Recovery may reinitialize the buses, but the published layout is fixed. */
@@ -1160,6 +1165,31 @@ static void apple_ppn_remove(struct platform_device *pdev)
 	mutex_unlock(&p->lock);
 }
 
+static ssize_t bad_block_bitmap_read(struct file *file, struct kobject *kobj,
+				     struct bin_attribute *attr, char *buf,
+				     loff_t off, size_t count)
+{
+	struct apple_ppn *p = dev_get_drvdata(kobj_to_dev(kobj));
+	size_t size = NBUS * NCAU * DIV_ROUND_UP(p->geo.blocks, 8);
+
+	return memory_read_from_buffer(buf, count, &off, p->bad_block_bitmap, size);
+}
+static BIN_ATTR_RO(bad_block_bitmap, 0);
+
+static struct bin_attribute *apple_ppn_bin_attrs[] = {
+	&bin_attr_bad_block_bitmap,
+	NULL,
+};
+
+static const struct attribute_group apple_ppn_group = {
+	.bin_attrs = apple_ppn_bin_attrs,
+};
+
+static const struct attribute_group *apple_ppn_groups[] = {
+	&apple_ppn_group,
+	NULL,
+};
+
 static const struct of_device_id apple_ppn_of_match[] = {
 	{ .compatible = "apple,s5l8942-ppn" },
 	{ .compatible = "apple,s5l8940x-ppn" },
@@ -1173,6 +1203,7 @@ static struct platform_driver apple_ppn_driver = {
 	.driver = {
 		.name = "apple-ppn",
 		.of_match_table = apple_ppn_of_match,
+		.dev_groups = apple_ppn_groups,
 	},
 };
 module_platform_driver(apple_ppn_driver);

@@ -23,9 +23,12 @@ one status byte per page. The SLC row view has the same layout under
 `slc/`, with the SLC page count per block. Bank order is
 `2 × CAU + bus`. All physical blocks are included, even blocks the VFL
 excludes or classifies as bad. The SLC VFL log preserves the four usage
-tables used for that classification. The PPN driver's separate feature
-bitmap is queried internally and is unavailable through the current dump
-interface.
+tables used for that classification. The PPN driver also exposes the raw
+package bitmap read during probe as
+`/sys/bus/platform/devices/31200000.ppn/bad_block_bitmap`. Save a copy
+alongside the capture when the running kernel provides it. It contains
+`ceil(blocks / 8)` bytes per bank in the same order, with no padding
+between banks. It is distinct from the VFL usage tables.
 
 The raw page is 16,448 bytes, interleaved as four units of 1,024 data bytes,
 16 metadata bytes, then 3,072 data bytes. A failed driver read has a
