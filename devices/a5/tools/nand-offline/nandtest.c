@@ -1542,6 +1542,8 @@ int main(int argc, char **argv)
 		ret = lwvmw_run(&aw);
 		CHECK(ret == -ESTALE, "LwVM write refused when the media holds another header (%d)", ret);
 		printf("  device: %lu reads, %lu programs, %lu erases\n", d->reads, d->progs, d->erases);
+		sftl_exit(vfl);
+		free(vfl);
 		goto done;
 	}
 	if (argc > 2 && !strcmp(argv[2], "--rung7")) {
@@ -1560,6 +1562,8 @@ int main(int argc, char **argv)
 		CHECK(!ret, "rung 6 check after the reclaim (%d)", ret);
 		printf("  device: %lu reads, %lu programs, %lu erases, %lu pages skipped\n",
 		       d->reads, d->progs, d->erases, d->pages_gapped);
+		sftl_exit(vfl);
+		free(vfl);
 		goto done;
 	}
 	if (argc > 2 && !strcmp(argv[2], "--rung6")) {
@@ -1580,6 +1584,8 @@ int main(int argc, char **argv)
 		a6.commit = false;
 		ret = rung6_run(&a6);
 		CHECK(!ret, "rung 6 check of the overlay after the commit (%d)", ret);
+		sftl_exit(vfl);
+		free(vfl);
 		goto done;
 	}
 	if (argc > 2 && (!strcmp(argv[2], "--rung3") || !strcmp(argv[2], "--rung4") ||
@@ -1606,6 +1612,8 @@ int main(int argc, char **argv)
 		}
 		printf("  device: %lu reads, %lu programs, %lu erases, %lu pages skipped\n",
 		       d->reads, d->progs, d->erases, d->pages_gapped);
+		sftl_exit(vfl);
+		free(vfl);
 		goto done;
 	}
 	fs = calloc(1, sizeof(*fs));
