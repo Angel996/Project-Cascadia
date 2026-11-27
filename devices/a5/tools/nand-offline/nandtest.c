@@ -1360,7 +1360,7 @@ static void writer_tests(struct device *d, const char *dir)
 int main(int argc, char **argv)
 {
 	struct device *d;
-	struct sftl *fs;
+	struct sftl *fs = NULL;
 	int ret, closed = 0;
 	u32 i;
 	bool do_write = false;
@@ -1702,6 +1702,10 @@ int main(int argc, char **argv)
 		writer_tests(d, argv[1]);
 
 done:
+	if (fs) {
+		sftl_exit(fs);
+		free(fs);
+	}
 	dev_close(d);
 	printf("\n%d checks passed, %d failed\n", checks_passed, checks_failed);
 	return checks_failed ? 1 : 0;
