@@ -188,6 +188,14 @@ int rung3_run(const struct rung3_args *a)
 	}
 
 	/* 2. */
+	/* Writer startup can relocate a torn frontier before a fence exists. */
+	for (i = 0; i < SFTL_NUM_SB; i++) {
+		if (fs->torn[i / 8] & (1u << (i % 8))) {
+			sftl_err("rung3: torn sb %u requires recovery before the scratch test", i);
+			ret = -EUCLEAN;
+			goto out;
+		}
+	}
 	ret = sftl_writer_start(fs, 1);
 	if (ret) {
 		sftl_err("rung3: writer start %d", ret);

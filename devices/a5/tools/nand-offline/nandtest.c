@@ -1026,6 +1026,15 @@ static void incident_test(const char *dir)
 		d->usage[b] = fs->usage[b];
 	CHECK(fs->replay_applied >= n && ((fs->torn[torn_sb / 8] >> (torn_sb % 8)) & 1),
 	      "recovery mount: %u replayed, sb %u seen torn", fs->replay_applied, torn_sb);
+	{
+		struct rung3_args scratch = { .ops = &dev_ops, .hw = d, .nlbas = 2000,
+					     .search_from = 100000 };
+		unsigned long progs = d->progs, erases = d->erases;
+
+		ret = rung3_run(&scratch);
+		CHECK(ret == -EUCLEAN && d->progs == progs && d->erases == erases,
+		      "scratch validation refuses the torn frontier before programming or erasing (%d)", ret);
+	}
 	ret = sftl_writer_start(fs, 1);
 	CHECK(!ret && fs->rec[torn_sb].type == SFTL_SB_AWAIT_ERASE && !fs->rec[torn_sb].valid,
 	      "writer start gives sb %u up (%d): type %u valid %u", torn_sb, ret,

@@ -54,6 +54,7 @@ static const struct sftl_ops r3_ops = {
 static int __init r3_init(void)
 {
 	struct apple_ppn *ppn = apple_ppn_get();
+	struct apple_ppn_geo geo;
 	struct rung3_args a = { .ops = &r3_ops, .nlbas = nlbas, .search_from = search_from };
 
 	if (!ppn) {
@@ -65,8 +66,14 @@ static int __init r3_init(void)
 		pr_err("rung3: apple_ppn not loaded with allow_write=1\n");
 		result = -EPERM;
 	} else {
-		a.hw = ppn;
-		result = rung3_run(&a);
+		apple_ppn_geometry(ppn, &geo);
+		result = sftl_geo_select(geo.blocks, geo.mlc_pages, geo.slc_pages);
+		if (result)
+			pr_err("rung3: no FTL profile for %u x %u\n", geo.blocks, geo.mlc_pages);
+		else {
+			a.hw = ppn;
+			result = rung3_run(&a);
+		}
 	}
 	pr_info("rung3: done: %d\n", result);
 	apple_ppn_put(ppn);
