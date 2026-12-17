@@ -4,6 +4,23 @@
 #include "sftl_port.h"
 
 #define LWVM_MAGIC_0	0xcf88906au
+static u32 lwvm_chunk_lbas(u64 media_size)
+{
+	u64 media_lbas, per_chunk;
+	u32 chunk_lbas = 1;
+
+	if (!media_size || media_size % SFTL_LBA_SIZE)
+		return 0;
+	media_lbas = media_size / SFTL_LBA_SIZE;
+	per_chunk = (media_lbas + SFTL_LWVM_CHUNKS - 1) / SFTL_LWVM_CHUNKS;
+	while (chunk_lbas < per_chunk) {
+		if (chunk_lbas > 0x7fffffffu)
+			return 0;
+		chunk_lbas <<= 1;
+	}
+	return chunk_lbas;
+}
+
 #define ENTRY_OFF	0x200
 #define MAP_OFF		0x800
 #define MAP_HEADER	0xf000
@@ -41,6 +58,13 @@ static u32 header_crc(const u8 *hdr)
 	return ~crc;
 }
 
+u32 sftl_lwvm_backup_lba(u64 media_size)
+{
+	u32 chunk_lbas = lwvm_chunk_lbas(media_size);
+
+	return chunk_lbas ? chunk_lbas - 1 : SFTL_UNMAPPED;
+}
+
 static void utf16_to_ascii(const u8 *in, char *out, unsigned int n)
 {
 	unsigned int i;
@@ -55,23 +79,9 @@ static void utf16_to_ascii(const u8 *in, char *out, unsigned int n)
 	out[i] = 0;
 }
 
-static u32 lwvm_chunk_lbas(u64 media_size)
-{
-	u64 chunk = SFTL_LBA_SIZE;
-
-	/* The on-media map holds 1024 chunks; only these P105 sizes are known. */
-	if (media_size != 16000000000ull && media_size != 32000000000ull &&
-	    media_size != 64000000000ull)
-		return 0;
-	while (chunk * SFTL_LWVM_CHUNKS < media_size)
-		chunk <<= 1;
-	return (u32)(chunk / SFTL_LBA_SIZE);
-}
-
 int sftl_lwvm_parse(const u8 *hdr, const u8 *backup, struct sftl_lwvm *out)
 {
-	u32 i, j, chunk_lbas;
-	u64 chunk_bytes;
+	u32 i, j;
 
 	if (sftl_get32(hdr) != LWVM_MAGIC_0)
 		return -EINVAL;
@@ -81,12 +91,15 @@ int sftl_lwvm_parse(const u8 *hdr, const u8 *backup, struct sftl_lwvm *out)
 		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 	out->media_size = sftl_get64(hdr + 0x20);
-	chunk_lbas = lwvm_chunk_lbas(out->media_size);
-	if (!chunk_lbas)
-		return -EINVAL;
-	out->chunk_lbas = chunk_lbas;
-	chunk_bytes = (u64)chunk_lbas * SFTL_LBA_SIZE;
-	out->nparts = sftl_get32(hdr + 0x28);
+	{
+		u32 chunk_lbas = lwvm_chunk_lbas(out->media_size);
+
+		if (!chunk_lbas)
+			return -EINVAL;
+		out->nparts = sftl_get32(hdr + 0x28);
+		for (i = 0; i < out->nparts && i < SFTL_MAX_PARTS; i++)
+			out->part[i].chunk_lbas = chunk_lbas;
+	}
 	if (out->nparts > SFTL_MAX_PARTS)
 		return -EINVAL;
 	for (i = 0; i < out->nparts; i++) {
@@ -96,7 +109,6 @@ int sftl_lwvm_parse(const u8 *hdr, const u8 *backup, struct sftl_lwvm *out)
 		p->start = sftl_get64(e + 32);
 		p->end = sftl_get64(e + 40);
 		p->attrs = sftl_get64(e + 48);
-		p->chunk_lbas = chunk_lbas;
 		utf16_to_ascii(e + 56, p->name, sizeof(p->name));
 		if (p->end <= p->start || p->end > out->media_size)
 			return -EINVAL;
@@ -120,7 +132,8 @@ int sftl_lwvm_parse(const u8 *hdr, const u8 *backup, struct sftl_lwvm *out)
 	}
 	for (i = 0; i < out->nparts; i++) {
 		struct sftl_part *p = &out->part[i];
-		u64 chunks = (p->end - p->start + chunk_bytes - 1);
+		u64 chunk_bytes = (u64)p->chunk_lbas * SFTL_LBA_SIZE;
+		u64 chunks = p->end - p->start + chunk_bytes - 1;
 
 #ifdef __KERNEL__
 		do_div(chunks, (u32)chunk_bytes);
@@ -139,8 +152,6 @@ int sftl_lwvm_parse(const u8 *hdr, const u8 *backup, struct sftl_lwvm *out)
 int sftl_lwvm_load(struct sftl *fs, struct sftl_lwvm *out)
 {
 	u8 *a, *b;
-	u64 media_size;
-	u32 backup_lba;
 	int ret;
 
 	a = sftl_alloc(SFTL_LBA_SIZE * 2);
@@ -148,30 +159,14 @@ int sftl_lwvm_load(struct sftl *fs, struct sftl_lwvm *out)
 		return -ENOMEM;
 	b = a + SFTL_LBA_SIZE;
 	ret = sftl_read_lba(fs, 0, a, NULL);
-	if (ret)
-		goto done;
-	/* Read the backup only at a geometry supported by this parser. */
-	if (sftl_get32(a) != LWVM_MAGIC_0 ||
-	    header_crc(a) != sftl_get32(a + 0x2c)) {
-		ret = -EINVAL;
-		goto done;
+	if (!ret) {
+		u32 backup_lba = sftl_lwvm_backup_lba(sftl_get64(a + 0x20));
+
+		ret = backup_lba != SFTL_UNMAPPED ?
+			sftl_read_lba(fs, backup_lba, b, NULL) : -EINVAL;
 	}
-	media_size = sftl_get64(a + 0x20);
-	backup_lba = lwvm_chunk_lbas(media_size);
-	if (!backup_lba) {
-		ret = -EINVAL;
-		goto done;
-	}
-	backup_lba--;
-	/* Never expose a header whose logical capacity exceeds the mounted FTL. */
-	if (media_size / SFTL_LBA_SIZE > fs->total_lbas) {
-		ret = -ENODEV;
-		goto done;
-	}
-	ret = sftl_read_lba(fs, backup_lba, b, NULL);
 	if (!ret)
 		ret = sftl_lwvm_parse(a, b, out);
-done:
 	sftl_free(a);
 	return ret;
 }
@@ -179,13 +174,12 @@ done:
 /* Partition-relative LBA to FTL LBA, through the chunk map. */
 int sftl_part_lba(const struct sftl_part *p, u32 rel_lba, u32 *lba)
 {
-	u32 chunk;
-	u32 pc;
+	u32 chunk, pc;
 
-	if (!p->chunk_lbas)
+	if (!p->chunk_lbas || rel_lba >= p->nlbas)
 		return -EINVAL;
 	chunk = rel_lba / p->chunk_lbas;
-	if (rel_lba >= p->nlbas || chunk >= p->nchunks)
+	if (chunk >= p->nchunks)
 		return -EINVAL;
 	pc = p->chunk[chunk];
 	if (pc == 0xffff)

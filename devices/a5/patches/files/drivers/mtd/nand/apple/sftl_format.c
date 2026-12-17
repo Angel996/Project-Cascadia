@@ -32,15 +32,13 @@ void sftl_btoc_append(struct sftl_btoc_entry *ent, u32 *n, u64 first_weave,
 }
 
 /*
- * img must hold SFTL_BTOC_MAX_LBAS.  force_nb, when non-zero, overrides the
- * number of pages needed for the entries.  Returns the bytes used (nb LBAs).
+ * img must hold 2 pages.  force_nb, when non-zero, overrides the choice of 4
+ * or 8.  Returns the bytes used (nb LBAs).
  */
 u32 sftl_btoc_build(const struct sftl_btoc_entry *ent, u32 n, u8 *img, u32 *nb_out,
 		    u32 force_nb)
 {
-	u32 nb = force_nb ? force_nb :
-		((n + 1 + SFTL_PAGE_SIZE / 16 - 1) / (SFTL_PAGE_SIZE / 16)) *
-		SFTL_LBAS_PER_PAGE;
+	u32 nb = force_nb ? force_nb : (n + 1 <= SFTL_PAGE_SIZE / 16 ? 4 : 8);
 	u32 i;
 
 	memset(img, 0, nb * SFTL_LBA_SIZE);
@@ -63,6 +61,7 @@ int sftl_tree_serialize(struct sftl *fs, u8 *lbas, u32 max_lbas, u32 *runs_out,
 			u32 *used_out)
 {
 	u32 lba = 0, lidx = 0, total = 0;
+	u32 disk_unmapped = fs->banks == SFTL_MAX_BANKS ? 0x00ffffffu : SFTL_UNMAPPED;
 
 	memset(lbas, 0, (size_t)max_lbas * SFTL_LBA_SIZE);
 	while (lba < fs->total_lbas) {
@@ -87,7 +86,7 @@ int sftl_tree_serialize(struct sftl *fs, u8 *lbas, u32 max_lbas, u32 *runs_out,
 				       sftl_map_get(&fs->map, lba + span) == start + span)
 					span++;
 			}
-			sftl_put32(img + 8 + 8 * r, start);
+			sftl_put32(img + 8 + 8 * r, start == SFTL_UNMAPPED ? disk_unmapped : start);
 			sftl_put32(img + 12 + 8 * r, span);
 			lba += span;
 			r++;
@@ -106,7 +105,7 @@ int sftl_tree_serialize(struct sftl *fs, u8 *lbas, u32 max_lbas, u32 *runs_out,
 
 /*
  * Tree LBAs a context carries for a tree of 'used' LBAs: at least
- * SFTL_TREE_PAD (32 on the reference package, 16 on 030800P), else used
+ * SFTL_TREE_LBAS (32 on the reference package, 16 on 030800P), else used
  * rounded up to 16, with no empty LBA when used is already a multiple.  iOS
  * contexts seen: 26 used in 32; 172, 173, 174 and 176 used, all in 176; on
  * 030800P, 8 used in 16.
@@ -115,7 +114,7 @@ u32 sftl_ctx_tree_lbas(u32 used)
 {
 	u32 n = (used + 15) & ~15u;
 
-	return n < SFTL_TREE_PAD ? SFTL_TREE_PAD : n;
+	return n < SFTL_TREE_LBAS ? SFTL_TREE_LBAS : n;
 }
 
 static void put_ctx_meta(u8 *m, u8 section, u64 weave, u32 off, u32 len)

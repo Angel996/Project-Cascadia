@@ -12,8 +12,10 @@
  */
 
 #include <linux/delay.h>
+#include <linux/ctype.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -21,7 +23,11 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 #include "apple_ppn.h"
 #include "sftl.h"
@@ -108,16 +114,12 @@
 #define POWER_STATE_ASYNC	2
 
 #define NBUS			2
+#define NCAU_LEGACY		2
+#define NCAU_MAX		4
 #define BUS_CE			0		/* the one populated CE on each bus */
 #define ROW_ADDR_BYTES		4		/* program and erase, PPN 1.5 and later */
-/*
- * Read address = u16 byte count, u16 column, row.  The row is 4 bytes from
- * PPN 1.5.0; before, it is as wide as page, block, CAU and bits-per-cell
- * bits together, rounded up to bytes (iBEC 12H321 0x9ff084ae-0x9ff084fe).
- */
-#define PPN_VERSION_1_5		0x010500
-#define PPN_VERSION_1_5_5	0x010505
-#define RAW_UNIT_BYTES		4112u		/* 4096 data + 16 metadata */
+#define FULL_ADDR_BYTES		8		/* read: byte count, column, row */
+#define RAW_PAGE_BYTES		16448u
 #define UNIT_SECTOR_BYTES	1028u
 #define UNIT_SECTORS		4u
 #define RAW_UNIT_DATA1		1024u
@@ -133,59 +135,53 @@ static bool hold_probe;
 module_param(hold_probe, bool, 0644);
 MODULE_PARM_DESC(hold_probe, "Defer probing the hardware until cleared and bound");
 
+#ifndef CONFIG_APPLE_PPN_DISCOVERY_ONLY
+#ifndef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
 static bool allow_write;
-module_param(allow_write, bool, 0444);
+module_param(allow_write, bool, 0600);
 MODULE_PARM_DESC(allow_write, "Permit program and erase operations");
-
-/* One exact 32 GB package may be admitted for guarded physical and FTL tests.
- * Its normal NAND install stays closed until the test stages pass on device.
- * Both this flag and allow_write must be explicit. */
-static bool allow_32g_test;
-module_param(allow_32g_test, bool, 0444);
-MODULE_PARM_DESC(allow_32g_test, "Admit the exact 32 GB SanDisk package for a guarded physical test");
-
-/* The layout writer needs ordinary FTL writes after the reserved-block and
- * spare-superblock tests have passed.  Keep this independent of the test gate
- * so the test image cannot accidentally write normal FTL blocks. */
-static bool allow_32g_full_write;
-module_param(allow_32g_full_write, bool, 0444);
-MODULE_PARM_DESC(allow_32g_full_write, "Permit full FTL writes on the exact 32 GB SanDisk package");
-
-/* Set only after a live read-only FTL plan identifies one erased, full-width
- * spare.  The test module checks its VFL allocation and every page again. */
-static int test_32g_spare_sb = -1;
-module_param(test_32g_spare_sb, int, 0644);
-MODULE_PARM_DESC(test_32g_spare_sb, "One 32 GB FTL spare superblock allowed for a guarded test (-1 disables)");
-
-/* The two-CAU 16 GB package reports the same firmware ID. Keep the 32 GB
- * admission and block policy tied to the same four-CAU geometry. */
-static bool ppn_is_32g_sandisk(const struct apple_ppn_geo *geo)
-{
-	return !memcmp(geo->firmware, "040471P_SNDSK_19", 16) &&
-	       geo->version == PPN_VERSION_1_5_5 && geo->caus == 4 &&
-	       geo->blocks == 1056 && geo->mlc_pages == 256 && geo->slc_pages == 128 &&
-	       geo->page_bits == 8 && geo->block_bits == 11 && geo->cau_bits == 4 &&
-	       geo->units == 4;
-}
-
-/* The 32 GB trial can touch only the two VFL-reserved blocks, or one explicitly
- * chosen spare superblock.  Normal FTL/LwVM writes remain closed. */
-#ifndef SFTL_NO_WRITE
-static bool ppn_write_block_allowed(const struct apple_ppn_geo *geo,
-				    unsigned int bank, unsigned int block)
-{
-	if (!ppn_is_32g_sandisk(geo))
-		return true;
-	if (allow_32g_full_write)
-		return true;
-	if ((bank == 1 || bank == 7) && block == 1052)
-		return true;
-	return test_32g_spare_sb >= 0 && test_32g_spare_sb < 1052 &&
-	       bank < 8 && block == test_32g_spare_sb;
-}
+static bool allow_8bank_async;
+module_param(allow_8bank_async, bool, 0400);
+MODULE_PARM_DESC(allow_8bank_async,
+		 "Allow the 8-bank PPN async-SDR transition and array reads");
+#else
+/* Separate, boot-only opt-ins: metadata capture never reads array data blocks. */
+static bool allow_array_read_once;
+module_param(allow_array_read_once, bool, 0400);
+MODULE_PARM_DESC(allow_array_read_once,
+		 "One-shot page read using explicit per-bank array_read_blocks");
+static unsigned int array_read_blocks[NBUS * NCAU_MAX];
+static unsigned int array_read_blocks_count;
+module_param_array_named(array_read_blocks, array_read_blocks, uint,
+			 &array_read_blocks_count, 0400);
+MODULE_PARM_DESC(array_read_blocks,
+		 "Explicit block number for each bank; required for array reads");
+static bool allow_readonly_metadata;
+module_param(allow_readonly_metadata, bool, 0400);
+MODULE_PARM_DESC(allow_readonly_metadata,
+		 "Read-only eight-bank BBT and VFL snapshot; no array sample reads");
+/* Requires metadata opt-in; keeps the bus available only for bounded sysfs reads. */
+static bool allow_readonly_page_stream;
+module_param(allow_readonly_page_stream, bool, 0400);
+MODULE_PARM_DESC(allow_readonly_page_stream,
+		 "Enable bounded read-only PPN page stream; requires allow_readonly_metadata");
+#endif
 #endif
 
-#if defined(CONFIG_APPLE_PPN_FAULT_INJECT) && !defined(SFTL_NO_WRITE)
+static bool ppn_8bank_async_enabled(void)
+{
+#ifdef CONFIG_APPLE_PPN_DISCOVERY_ONLY
+	return false;
+#elif defined(CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC)
+	return allow_array_read_once || allow_readonly_metadata ||
+		allow_readonly_page_stream;
+#else
+	return allow_8bank_async;
+#endif
+}
+
+#if defined(CONFIG_APPLE_PPN_FAULT_INJECT) && !defined(SFTL_NO_WRITE) && \
+	!defined(CONFIG_APPLE_PPN_DISCOVERY_ONLY)
 #define PPN_INJECT	1
 /*
  * Test only (CONFIG_APPLE_PPN_FAULT_INJECT): make the media look as if a
@@ -232,12 +228,43 @@ struct ppn_bus {
 	u32 if_ctrl;			/* what a software reset writes back */
 };
 
+#define BBT_MAX_BYTES		512u
+#define VFL_BLOCK_A		2086u
+#define VFL_BLOCK_B		2087u
+#define VFL_SNAPSHOT_HEADER_SIZE	44u
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+#define PPN_PAGE_STREAM_HEADER_SIZE	28u
+#define PPN_PAGE_STREAM_MAX_OOB_READS	16384u
+#define PPN_PAGE_STREAM_MAX_FULL_READS	2048u
+#define PPN_PAGE_STREAM_IDLE_MS		120000u
+#define PPN_PAGE_STREAM_OP_OOB		0u
+#define PPN_PAGE_STREAM_OP_FULL		1u
+#define PPN_PAGE_STREAM_OP_FINISH	2u
+#endif
+#define VFL_SNAPSHOT_RECORD_HEADER_SIZE	28u
+#define VFL_ST_ERASED		0x49
+
 struct apple_ppn {
 	struct device *dev;
 	struct ppn_bus bus[NBUS];
 	struct mutex lock;
 	bool gone;
+	bool bbt_valid;
 	struct apple_ppn_geo geo;	/* from the device parameters at bring-up */
+	u8 bad_block_bitmap[NBUS * NCAU_MAX * BBT_MAX_BYTES];
+	void *vfl_snapshot;
+	size_t vfl_snapshot_size;
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	bool diag_transition_attempted;
+	bool diag_page_stream_active;
+	unsigned int diag_page_reads;
+	unsigned int diag_page_oob_reads;
+	unsigned int diag_page_full_reads;
+	u8 *diag_page_scratch;
+	u8 *diag_page_response;
+	size_t diag_page_response_len;
+	struct delayed_work diag_page_timeout_work;
+#endif
 };
 
 /*
@@ -246,8 +273,6 @@ struct apple_ppn {
  * 1064 x 256) and 030800P (2088 x 128); any other probes read-only, and the
  * FTL mounts only a package it has a profile for.
  */
-#define BBT_MAX_BYTES		512u
-
 static struct apple_ppn *ppn_singleton;
 static DEFINE_MUTEX(ppn_global_lock);
 
@@ -330,17 +355,18 @@ static int cmd_addr(const struct ppn_bus *b, u32 op, u32 addr, unsigned int nbyt
 	return wait_phase(b, RW_CMD1 | RW_ADDR);
 }
 
+#ifndef CONFIG_APPLE_PPN_DISCOVERY_ONLY
 /* Read command with the full address: byte count, byte column, row. */
-static int cmd_read_full(const struct ppn_bus *b, u32 row, unsigned int units,
-			 unsigned int full_addr_bytes)
+static int cmd_read_full(const struct ppn_bus *b, u32 row)
 {
 	wr(b, C_CMD, OP_READ | OP_READ_CONFIRM << 8);
-	wr(b, C_ADDR0, units * RAW_UNIT_BYTES);
+	wr(b, C_ADDR0, RAW_PAGE_BYTES);
 	wr(b, C_ADDR1, row);
-	wr(b, C_ADDRNUM, (full_addr_bytes + 7) & 7);
+	wr(b, C_ADDRNUM, (FULL_ADDR_BYTES + 7) & 7);
 	wr(b, C_RW_CTRL, RW_CMD1 | RW_CMD2 | RW_ADDR);
 	return wait_phase(b, RW_CMD1 | RW_CMD2 | RW_ADDR);
 }
+#endif
 
 /*
  * Arm a status poll on the bus.  Separated from waiting for it so the program
@@ -429,6 +455,7 @@ static int rx_burst(const struct ppn_bus *b, u8 *buf, unsigned int n)
 	return 0;
 }
 
+#ifndef CONFIG_APPLE_PPN_DISCOVERY_ONLY
 static int wait_tx_done(const struct ppn_bus *b)
 {
 	u32 v;
@@ -453,11 +480,13 @@ static int tx_burst(const struct ppn_bus *b, const u8 *buf, unsigned int n)
 	iowrite32_rep(b->fmi + F_DATA, buf, n / 4);
 	return wait_tx_done(b);
 }
+#endif
 
 /*
  * One 4112-byte unit, one start, four sectors of 1028 bytes.  The stream is
  * 1024 data, 16 metadata, 3072 data, so the metadata straddles sectors 0 and 1.
  */
+#ifndef CONFIG_APPLE_PPN_DISCOVERY_ONLY
 static int rx_unit(const struct ppn_bus *b, u8 *data, u8 *meta)
 {
 	void __iomem *fifo = b->fmi + F_DATA;
@@ -488,8 +517,9 @@ static int rx_unit(const struct ppn_bus *b, u8 *data, u8 *meta)
 	ioread32_rep(fifo, data + 3068, 257);
 	return 0;
 }
+#endif
 
-#ifndef SFTL_NO_WRITE
+#if !defined(SFTL_NO_WRITE) && !defined(CONFIG_APPLE_PPN_DISCOVERY_ONLY)
 /*
  * Transmit one 4112-byte unit the way a unit is received: one start, four
  * sectors of 1028 bytes, the 16 metadata bytes 1024 bytes into the stream.
@@ -618,6 +648,7 @@ out:
  * Get feature: data in bursts of up to 1024 bytes; a tail shorter than a word
  * goes as one last 4-byte burst.
  */
+#ifndef CONFIG_APPLE_PPN_DISCOVERY_ONLY
 static int get_feature(const struct ppn_bus *b, u32 feature, u8 *buf, unsigned int n)
 {
 	unsigned int done = 0;
@@ -657,12 +688,18 @@ static int get_feature(const struct ppn_bus *b, u32 feature, u8 *buf, unsigned i
 }
 
 /* Set feature: one 4-byte word out. */
-static int set_feature(const struct ppn_bus *b, u32 feature, u32 value)
+static int set_feature(struct apple_ppn *p, const struct ppn_bus *b,
+		       unsigned int bus, u32 feature, u32 value)
 {
 	__le32 v = cpu_to_le32(value);
-	u8 st;
+	u8 st = 0xff;
 	int ret;
 
+	dev_info(p->dev,
+		 "bus %u CE0 SET_FEATURE cmd=%02x addr=%02x %02x data=%02x %02x %02x %02x confirm=%02x\n",
+		 bus, OP_SET_FEAT, feature & 0xff, (feature >> 8) & 0xff,
+		 value & 0xff, (value >> 8) & 0xff, (value >> 16) & 0xff,
+		 (value >> 24) & 0xff, OP_FEAT_CONFIRM);
 	ce_select(b);
 	wr(b, F_CONTROL, CONTROL_STOP);
 	ret = cmd_addr(b, OP_SET_FEAT, feature, 2);
@@ -681,8 +718,15 @@ static int set_feature(const struct ppn_bus *b, u32 feature, u32 value)
 	wr(b, F_CONTROL, CONTROL_STOP);
 	ce_deselect(b);
 	bus_soft_reset(b);
+	if (ret)
+		dev_err(p->dev, "bus %u SET_FEATURE 0x%04x failed: ret=%d status=%02x\n",
+			bus, feature, ret, st);
+	else
+		dev_info(p->dev, "bus %u SET_FEATURE 0x%04x completed: status=%02x\n",
+			 bus, feature, st);
 	return ret;
 }
+#endif
 
 static int read_params(const struct ppn_bus *b, u8 *buf)
 {
@@ -706,57 +750,49 @@ static int read_params(const struct ppn_bus *b, u8 *buf)
 	return ret;
 }
 
-static int check_params(struct apple_ppn *p, const u8 *buf)
+static bool ppn_030800p_geometry(const struct apple_ppn_geo *g,
+				 unsigned int caus, unsigned int cau_bits)
 {
-	struct apple_ppn_geo *g = &p->geo;
-	u32 caus = get_unaligned_le32(buf + 0x10);
-	u32 raw_page = get_unaligned_le32(buf + 0x34);
+	return g->caus == caus && g->blocks == 2088 &&
+	       g->mlc_pages == 128 && g->slc_pages == 64 &&
+	       g->page_bits == 7 && g->block_bits == 12 &&
+	       g->cau_bits == cau_bits;
+}
 
-	/*
-	 * Raw page: 16448 bytes (16 KiB of data) on the iPad mini's packages,
-	 * 8224 (8 KiB) on the iPad 2's 010900P and 020076P.  CAUs per package:
-	 * 2, or 4 on 020076P.
-	 */
-	if (memcmp(buf, "PPN Device Info", 15) || (caus != 2 && caus != 4) ||
-	    (raw_page != 4 * RAW_UNIT_BYTES && raw_page != 2 * RAW_UNIT_BYTES)) {
-		dev_err(p->dev, "unexpected device parameters: %*ph\n", 64, buf);
+static int check_params(struct device *dev, const u8 *buf, struct apple_ppn_geo *g)
+{
+	if (memcmp(buf, "PPN Device Info", 16) ||
+	    get_unaligned_le32(buf + 0x34) != SFTL_PAGE_SIZE + SFTL_META_PAGE) {
+		dev_err(dev, "unexpected device parameters: %*ph\n", 64, buf);
 		return -ENODEV;
 	}
-	g->caus = caus;
-	g->units = raw_page / RAW_UNIT_BYTES;
+	g->caus = get_unaligned_le32(buf + 0x10);
 	g->blocks = get_unaligned_le32(buf + 0x18);
 	g->mlc_pages = get_unaligned_le32(buf + 0x20);
 	g->slc_pages = get_unaligned_le32(buf + 0x24);
 	g->cau_bits = get_unaligned_le32(buf + 0x14);
 	g->block_bits = get_unaligned_le32(buf + 0x1c);
 	g->page_bits = get_unaligned_le32(buf + 0x28);
-	if (g->version >= PPN_VERSION_1_5)
-		g->full_addr_bytes = 8;
-	else
-		g->full_addr_bytes = 4 + DIV_ROUND_UP(g->page_bits + g->block_bits + g->cau_bits +
-						      get_unaligned_le32(buf + 0x2c), 8);
-	/* sane field widths: the row, SLC bit included, fits in 32 bits */
-	if (!g->blocks || !g->mlc_pages || !g->slc_pages ||
-	    g->blocks > BIT(g->block_bits) || g->mlc_pages > BIT(g->page_bits) ||
-	    g->caus > BIT(g->cau_bits) ||
+	/* Bound each width before adding widths or using them in shifts. */
+	if ((g->caus != NCAU_LEGACY && g->caus != NCAU_MAX) ||
+	    g->page_bits >= 32 || g->block_bits >= 32 || g->cau_bits >= 32 ||
 	    g->page_bits + g->block_bits + g->cau_bits >= 32 ||
-	    DIV_ROUND_UP(g->blocks, 8) > BBT_MAX_BYTES) {
-		dev_err(p->dev, "device parameters out of range: %*ph\n", 64, buf);
+	    !g->blocks || g->blocks > BBT_MAX_BYTES * 8 ||
+	    !g->mlc_pages || !g->slc_pages || g->slc_pages > g->mlc_pages ||
+	    g->blocks > BIT(g->block_bits) || g->mlc_pages > BIT(g->page_bits) ||
+	    g->caus > BIT(g->cau_bits)) {
+		dev_err(dev, "device parameters out of range: %*ph\n", 64, buf);
 		return -ENODEV;
 	}
-	/*
-	 * Literal values: SFTL_BLOCKS and friends read sftl_geo, which apple_ftl
-	 * fills only when it mounts, after this probe (#69).
-	 */
-	g->reference = g->blocks == 1064 && g->mlc_pages == 256 &&
-		       g->slc_pages == 128 && g->page_bits == 8 &&
-		       g->block_bits == 11 && g->cau_bits == 4;
-	if (!g->reference)
-		dev_info(p->dev, "package geometry %u CAUs x %u blocks x %u pages (SLC %u) of %u KiB, row bits page %u block %u cau %u, PPN %06x, read address %u bytes: not the reference package\n",
-			 g->caus, g->blocks, g->mlc_pages, g->slc_pages, g->units * 4,
-			 g->page_bits, g->block_bits, g->cau_bits, g->version,
-			 g->full_addr_bytes);
 	return 0;
+}
+
+static bool same_geometry(const struct apple_ppn_geo *a, const struct apple_ppn_geo *b)
+{
+	return a->blocks == b->blocks && a->mlc_pages == b->mlc_pages &&
+	       a->slc_pages == b->slc_pages && a->caus == b->caus &&
+	       a->page_bits == b->page_bits &&
+	       a->block_bits == b->block_bits && a->cau_bits == b->cau_bits;
 }
 
 /*
@@ -767,10 +803,22 @@ static int check_params(struct apple_ppn *p, const u8 *buf)
 static int ppn_bringup(struct apple_ppn *p)
 {
 	u8 *buf;
-	u8 fw[16], id[8];
-	unsigned int bbt_bytes;
-	unsigned int n, c;
+	u8 id[8] = {};
+	struct apple_ppn_geo geo = {};
+	unsigned int n;
 	int ret;
+#ifndef CONFIG_APPLE_PPN_DISCOVERY_ONLY
+	u8 fw[16];
+	unsigned int bbt_bytes;
+	unsigned int c;
+	bool is_030800p;
+	bool read_bbt;
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	read_bbt = allow_readonly_metadata;
+#else
+	read_bbt = true;
+#endif
+#endif
 
 	buf = kmalloc(512, GFP_KERNEL);
 	if (!buf)
@@ -797,27 +845,97 @@ static int ppn_bringup(struct apple_ppn *p)
 		wr(b, C_IF_CTRL, b->if_ctrl);
 
 		ret = read_id(b, id);
-		/*
-		 * PPN version, bytes 3-5: 1.5.5 on the iPad mini's packages, 1.0.3
-		 * on the iPad 2's 010900P, 1.0.6 on its 020076P.
-		 */
-		if (ret || memcmp(id, "PPN", 3) || id[3] != 1 ||
-		    !((id[4] == 5 && id[5] == 5) || (id[4] == 0 && (id[5] == 3 || id[5] == 6)))) {
+		if (ret || memcmp(id, "PPN", 3) || id[3] != 1 || id[4] != 5 || id[5] != 5) {
 			dev_err(p->dev, "bus %u: id %*ph (ret %d)\n", n, 8, id, ret);
 			ret = ret ? ret : -ENODEV;
 			goto out;
 		}
-		p->geo.version = id[3] << 16 | id[4] << 8 | id[5];
+		dev_info(p->dev, "bus %u: PPN read ID %8ph\n", n, id);
+	}
+	for (n = 0; n < NBUS; n++) {
+		struct apple_ppn_geo params = {};
+
+		ret = read_params(&p->bus[n], buf);
+		if (!ret)
+			ret = check_params(p->dev, buf, &params);
+		if (ret)
+			goto out;
+		if (n == 0)
+			geo = params;
+		else if (!same_geometry(&geo, &params)) {
+			dev_err(p->dev, "bus %u: mismatched PPN geometry\n", n);
+			ret = -ENODEV;
+			goto out;
+		}
+	}
+	dev_info(p->dev, "geometry: %u CAUs per bus; %u blocks x %u MLC pages (SLC %u), row bits %u/%u/%u\n",
+		 geo.caus, geo.blocks, geo.mlc_pages, geo.slc_pages, geo.page_bits,
+		 geo.block_bits, geo.cau_bits);
+#ifdef CONFIG_APPLE_PPN_DISCOVERY_ONLY
+	/* This image has no command path beyond reset, ID and parameter discovery. */
+	if (p->geo.blocks && !same_geometry(&p->geo, &geo)) {
+		dev_err(p->dev, "PPN geometry changed after discovery\n");
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!ppn_030800p_geometry(&geo, NCAU_MAX, 2)) {
+		dev_err(p->dev, "unexpected parameter-page geometry; expected 4 CAUs/bus and 2088/128/64 profile\n");
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!p->geo.blocks)
+		p->geo = geo;
+	p->bbt_valid = false;
+	dev_info(p->dev,
+		 "discovery-only: %u buses x %u CAUs/bus = %u declared banks; "
+		 "SET_FEATURE, GET_FEATURE, firmware/BBT reads and array access compiled out\n",
+		 NBUS, geo.caus, NBUS * geo.caus);
+	for (n = 0; n < geo.caus; n++)
+		dev_info(p->dev, "parameter-page bank map: %u=bus0/CAU%u, %u=bus1/CAU%u\n",
+			 n * NBUS, n, n * NBUS + 1, n);
+	ret = 0;
+	goto out;
+#else
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	/* This diagnostic image is deliberately bound to the discovered 8-bank geometry. */
+	if (!ppn_030800p_geometry(&geo, NCAU_MAX, 2)) {
+		dev_err(p->dev, "array diagnostic refuses non-matching 8-bank geometry\n");
+		ret = -ENODEV;
+		goto out;
+	}
+#endif
+	if (geo.caus == NCAU_MAX) {
+		/* Do not change an unrecognized 8-bank package's interface state. */
+		if (!ppn_030800p_geometry(&geo, NCAU_MAX, 2)) {
+			dev_err(p->dev, "unrecognized 8-bank PPN geometry; refusing power-state change\n");
+			ret = -ENODEV;
+			goto out;
+		}
+		if (!ppn_8bank_async_enabled()) {
+			dev_info(p->dev,
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+				 "8-bank discovery only; mode transition disabled (opt in with apple_ppn.allow_readonly_metadata=1 or allow_array_read_once=1)\n");
+#else
+				 "8-bank discovery only; async transition and array reads disabled (opt in with apple_ppn.allow_8bank_async=1)\n");
+#endif
+			if (p->geo.blocks && !same_geometry(&p->geo, &geo)) {
+				ret = -ENODEV;
+				goto out;
+			}
+			if (!p->geo.blocks)
+				p->geo = geo;
+			p->bbt_valid = false;
+			ret = 0;
+			goto out;
+		}
 	}
 
-	ret = read_params(&p->bus[0], buf);
-	if (!ret)
-		ret = check_params(p, buf);
-	if (ret)
-		goto out;
-
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	p->diag_transition_attempted = true;
+#endif
 	for (n = 0; n < NBUS; n++) {
-		ret = set_feature(&p->bus[n], FEAT_POWER_STATE, POWER_STATE_ASYNC);
+		ret = set_feature(p, &p->bus[n], n, FEAT_POWER_STATE,
+				  POWER_STATE_ASYNC);
 		if (ret) {
 			dev_err(p->dev, "bus %u: power state: %d\n", n, ret);
 			goto out;
@@ -829,68 +947,89 @@ static int ppn_bringup(struct apple_ppn *p)
 		wr(&p->bus[n], C_IF_CTRL, IF_CTRL_TIMING);
 	}
 
-	ret = get_feature(&p->bus[0], FEAT_FIRMWARE, fw, sizeof(fw));
-	if (ret)
-		goto out;
-	memcpy(p->geo.firmware, fw, 16);
-	p->geo.firmware[16] = 0;
-	if (memcmp(fw, "040472P_HYNIX_B_", 16))
-		p->geo.reference = false;
-	/*
-	 * Writable: the reference package, or a package whose FTL layout has
-	 * been read off its own media and checked offline (030800P, 2088 x 128:
-	 * spec dump 2026-11-21, nand-offline read/write/fault/LwVM tests).
-	 * The exact 32 GB SanDisk profile is admitted only with the extra test flag.
-	 */
-	p->geo.supported = p->geo.reference ||
-		(!memcmp(fw, "030800P\0\0\0\0\0\0\0\0\0", 16) && p->geo.blocks == 2088 &&
-		 p->geo.mlc_pages == 128 && p->geo.slc_pages == 64 && p->geo.page_bits == 7 &&
-		 p->geo.block_bits == 12 && p->geo.cau_bits == 1) ||
-		((allow_32g_test || allow_32g_full_write) && ppn_is_32g_sandisk(&p->geo));
-	if (!p->geo.supported && allow_write) {
-		dev_err(p->dev, "package %16pE is not a supported one: refusing allow_write\n", fw);
+	for (n = 0; n < NBUS; n++) {
+		ret = get_feature(&p->bus[n], FEAT_FIRMWARE, fw, sizeof(fw));
+		if (ret)
+			goto out;
+		dev_info(p->dev, "bus %u: package firmware %16pE\n", n, fw);
+		if (n == 0)
+			memcpy(geo.firmware, fw, sizeof(fw));
+		else if (memcmp(geo.firmware, fw, sizeof(fw))) {
+			dev_err(p->dev, "bus %u: mismatched PPN firmware\n", n);
+			ret = -ENODEV;
+			goto out;
+		}
+	}
+	is_030800p = !memcmp(geo.firmware, "030800P\0\0\0\0\0\0\0\0\0", 16);
+	geo.reference = !memcmp(geo.firmware, "040472P_HYNIX_B_", 16) &&
+		geo.caus == NCAU_LEGACY &&
+		geo.blocks == 1064 && geo.mlc_pages == 256 && geo.slc_pages == 128 &&
+		geo.page_bits == 8 && geo.block_bits == 11 && geo.cau_bits == 4;
+	geo.read_supported = geo.reference ||
+		(is_030800p && (ppn_030800p_geometry(&geo, NCAU_LEGACY, 1) ||
+				ppn_030800p_geometry(&geo, NCAU_MAX, 2)));
+	/* Eight-bank is enabled for read-only mount validation; writes remain 4-bank only. */
+	geo.supported = geo.reference ||
+		(is_030800p && (ppn_030800p_geometry(&geo, NCAU_LEGACY, 1) ||
+				ppn_030800p_geometry(&geo, NCAU_MAX, 2)));
+	/* Isolated writer build; runtime allow_write remains mandatory. */
+	geo.write_supported = geo.reference ||
+		(is_030800p && (ppn_030800p_geometry(&geo, NCAU_LEGACY, 1) ||
+				ppn_030800p_geometry(&geo, NCAU_MAX, 2)));
+#ifndef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	if (!geo.write_supported && allow_write) {
+		dev_err(p->dev, "package has no validated FTL/write profile; refusing allow_write\n");
 		ret = -ENODEV;
 		goto out;
 	}
-	if (!p->geo.supported)
-		dev_warn(p->dev, "package firmware %16pE: unsupported, read-only\n", fw);
-	else if (!p->geo.reference)
-		dev_info(p->dev, "package firmware %16pE: supported (not the reference package)\n", fw);
+#else
+	if (ppn_8bank_async_enabled() && !geo.read_supported) {
+		dev_err(p->dev, "array diagnostic refuses unrecognized NAND firmware\n");
+		ret = -ENODEV;
+		goto out;
+	}
+#endif
+	if (geo.read_supported && !geo.supported)
+		dev_info(p->dev, "8-bank PPN read profile validated; FTL mount remains disabled\n");
 
-	/* The bad-block tables are not used, but are always read here. */
-	bbt_bytes = DIV_ROUND_UP(p->geo.blocks, 8);
-	for (n = 0; n < NBUS; n++) {
-		for (c = 0; c < p->geo.caus; c++) {
-			ret = get_feature(&p->bus[n], FEAT_BAD_BLOCK | c << 8, buf, bbt_bytes);
-			if (ret) {
-				dev_err(p->dev, "bus %u cau %u: bad-block table: %d\n", n, c, ret);
-				goto out;
+	if (read_bbt) {
+		/* Keep raw per-CAU feature bytes in bank order; do not infer polarity. */
+		bbt_bytes = DIV_ROUND_UP(geo.blocks, 8);
+		for (n = 0; n < NBUS; n++) {
+			for (c = 0; c < geo.caus; c++) {
+				ret = get_feature(&p->bus[n], FEAT_BAD_BLOCK | c << 8,
+						  buf, bbt_bytes);
+				if (ret) {
+					dev_err(p->dev, "bus %u cau %u: bad-block table: %d\n",
+						n, c, ret);
+					goto out;
+				}
+				if (!p->geo.blocks)
+					memcpy(p->bad_block_bitmap +
+					       (c * NBUS + n) * bbt_bytes,
+					       buf, bbt_bytes);
 			}
 		}
+		p->bbt_valid = true;
+	} else {
+		p->bbt_valid = false;
 	}
+	/* Recovery may reinitialize the buses, but the published layout is fixed. */
+	if (!p->geo.blocks)
+		p->geo = geo;
+	else if (!same_geometry(&p->geo, &geo) ||
+		 memcmp(p->geo.firmware, geo.firmware, sizeof(geo.firmware))) {
+		dev_err(p->dev, "PPN package changed after probe\n");
+		ret = -ENODEV;
+	}
+#endif
+
 out:
 	kfree(buf);
 	return ret;
 }
 
-/*
- * An 8 KiB page crosses the bus as 1024 data, 16 metadata, 7168 data and 16
- * spare bytes, not as two of the 16 KiB packages' 4 KiB units (010900P: the
- * FTL's logical page numbers sit in that metadata; the spare bytes are not
- * data and are not decoded).  rx_unit() has stored data bytes 5120-5135 at
- * meta + 16 and the spare bytes in the last 16 bytes of data: put the data in
- * order, and return the spare bytes at meta + 16.
- */
-static void page_8k_order(u8 *data, u8 *meta)
-{
-	u8 spare[SFTL_META_LBA];
-
-	memcpy(spare, data + SFTL_LBA_SIZE * 2 - SFTL_META_LBA, SFTL_META_LBA);
-	memmove(data + 5136, data + 5120, SFTL_LBA_SIZE * 2 - 5136);
-	memcpy(data + 5120, meta + SFTL_META_LBA, SFTL_META_LBA);
-	memcpy(meta + SFTL_META_LBA, spare, SFTL_META_LBA);
-}
-
+#ifndef CONFIG_APPLE_PPN_DISCOVERY_ONLY
 static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int block,
 			  unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
 {
@@ -901,8 +1040,7 @@ static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int b
 	bus_soft_reset(b);
 	ce_select(b);
 	clear_events(b);
-	ret = cmd_read_full(b, make_row(p, bank >> 1, block, page, slc), p->geo.units,
-			    p->geo.full_addr_bytes);
+	ret = cmd_read_full(b, make_row(p, bank >> 1, block, page, slc));
 	if (!ret)
 		ret = op_status(b, &st);
 	if (ret)
@@ -913,19 +1051,261 @@ static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int b
 		unsigned int u;
 
 		ret = cmd_only(b, OP_DATA_OUT);
-		for (u = 0; !ret && u < p->geo.units; u++)
+		for (u = 0; !ret && u < SFTL_LBAS_PER_PAGE; u++)
 			ret = rx_unit(b, data + u * SFTL_LBA_SIZE, meta + u * SFTL_META_LBA);
 		if (!ret)
 			ret = cmd_only(b, OP_END);
-		if (!ret && p->geo.units == 2)
-			page_8k_order(data, meta);
 	}
 out:
 	ce_deselect(b);
 	bus_soft_reset(b);
 	return ret;
 }
+#endif /* !CONFIG_APPLE_PPN_DISCOVERY_ONLY */
 
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+static int ppn_array_read_once_diag(struct apple_ppn *p)
+{
+	u8 *pagebuf;
+	unsigned int bank;
+	unsigned int banks = NBUS * p->geo.caus;
+	int ret = 0;
+
+	if (!ppn_030800p_geometry(&p->geo, NCAU_MAX, 2) ||
+	    !p->geo.read_supported)
+		return -ENODEV;
+	if (array_read_blocks_count != banks) {
+		dev_err(p->dev, "array diagnostic requires one explicit block for each of %u banks\n",
+			banks);
+		return -EINVAL;
+	}
+	for (bank = 0; bank < banks; bank++) {
+		if (array_read_blocks[bank] >= p->geo.blocks) {
+			dev_err(p->dev, "array diagnostic bank %u block %u is outside geometry\n",
+				bank, array_read_blocks[bank]);
+			return -ERANGE;
+		}
+	}
+	pagebuf = kmalloc(SFTL_PAGE_SIZE + SFTL_META_PAGE, GFP_KERNEL);
+	if (!pagebuf)
+		return -ENOMEM;
+
+	dev_info(p->dev,
+		 "array diagnostic: one MLC read at selected block/page 0 per bank; no scan/retry\n");
+	for (bank = 0; bank < banks; bank++) {
+		u8 status = 0;
+		unsigned int block = array_read_blocks[bank];
+
+		ret = read_page_once(p, bank, block, 0, false, pagebuf,
+				     pagebuf + SFTL_PAGE_SIZE, &status);
+		dev_info(p->dev,
+			 "array diagnostic bank %u (bus %u CAU %u) block %u page 0: ret=%d status=%02x\n",
+			 bank, bank & 1, bank >> 1, block, ret, status);
+		if (!ret && status != ST_READY && status != 0x42)
+			ret = -EIO;
+		if (ret)
+			break;
+	}
+	memzero_explicit(pagebuf, SFTL_PAGE_SIZE + SFTL_META_PAGE);
+	kfree(pagebuf);
+	return ret;
+}
+
+/*
+ * Read-only raw VFL snapshot format (little endian): 44-byte header followed
+ * by fixed records.  Each record carries bank/bus/CAU, block/page, transport
+ * return, raw NAND status, data-valid flag, 16 KiB data and 64-byte metadata.
+ * The first erased page is retained as the log terminator; later pages are not
+ * read.  No BBT polarity or block classification is inferred here.
+ */
+static int ppn_vfl_snapshot_capture(struct apple_ppn *p)
+{
+	const size_t record_size = VFL_SNAPSHOT_RECORD_HEADER_SIZE +
+		SFTL_PAGE_SIZE + SFTL_META_PAGE;
+	const unsigned int banks = NBUS * p->geo.caus;
+	unsigned int max_records, records = 0, bank, slot, page;
+	size_t max_size;
+	u8 *snapshot, *pagebuf;
+	bool complete = true;
+
+	if (!ppn_030800p_geometry(&p->geo, NCAU_MAX, 2) || banks != 8)
+		return -ENODEV;
+	max_records = banks * 2 * p->geo.slc_pages;
+	max_size = VFL_SNAPSHOT_HEADER_SIZE + (size_t)max_records * record_size;
+	snapshot = kvzalloc(max_size, GFP_KERNEL);
+	pagebuf = kmalloc(SFTL_PAGE_SIZE + SFTL_META_PAGE, GFP_KERNEL);
+	if (!snapshot || !pagebuf) {
+		kvfree(snapshot);
+		kfree(pagebuf);
+		return -ENOMEM;
+	}
+	memcpy(snapshot, "PPNVFL1\0", 8);
+	put_unaligned_le32(1, snapshot + 8);
+	put_unaligned_le32(banks, snapshot + 12);
+	put_unaligned_le32(p->geo.blocks, snapshot + 16);
+	put_unaligned_le32(p->geo.slc_pages, snapshot + 20);
+	put_unaligned_le32(SFTL_PAGE_SIZE, snapshot + 24);
+	put_unaligned_le32(SFTL_META_PAGE, snapshot + 28);
+	put_unaligned_le32(VFL_SNAPSHOT_RECORD_HEADER_SIZE, snapshot + 32);
+
+	for (bank = 0; bank < banks && complete; bank++) {
+		for (slot = 0; slot < 2 && complete; slot++) {
+			unsigned int block = slot ? VFL_BLOCK_B : VFL_BLOCK_A;
+
+			for (page = 0; page < p->geo.slc_pages; page++) {
+				u8 *record = snapshot + VFL_SNAPSHOT_HEADER_SIZE +
+					(size_t)records * record_size;
+				u8 status = 0xff;
+				int ret;
+
+				memset(pagebuf, 0, SFTL_PAGE_SIZE + SFTL_META_PAGE);
+				ret = read_page_once(p, bank, block, page, true, pagebuf,
+						     pagebuf + SFTL_PAGE_SIZE, &status);
+				put_unaligned_le32(bank, record + 0);
+				put_unaligned_le32(bank & 1, record + 4);
+				put_unaligned_le32(bank >> 1, record + 8);
+				put_unaligned_le32(block, record + 12);
+				put_unaligned_le32(page, record + 16);
+				put_unaligned_le32((u32)ret, record + 20);
+				record[24] = status;
+				record[25] = (!ret && !(status & ST_GENERAL_ERR)) ? 1 : 0;
+				if (record[25]) {
+					memcpy(record + VFL_SNAPSHOT_RECORD_HEADER_SIZE,
+					       pagebuf, SFTL_PAGE_SIZE + SFTL_META_PAGE);
+				}
+				records++;
+				if (ret || (status & ST_GENERAL_ERR)) {
+					dev_err(p->dev,
+						"VFL snapshot stopped at bank %u block %u page %u: ret=%d status=%02x\n",
+						bank, block, page, ret, status);
+					complete = false;
+					break;
+				}
+				if (status == VFL_ST_ERASED)
+					break;
+			}
+		}
+	}
+	put_unaligned_le32(records, snapshot + 36);
+	put_unaligned_le32(complete ? 1 : 0, snapshot + 40);
+	p->vfl_snapshot = snapshot;
+	p->vfl_snapshot_size = VFL_SNAPSHOT_HEADER_SIZE +
+		(size_t)records * record_size;
+	if (complete)
+		dev_info(p->dev, "read-only VFL snapshot captured: %u banks, %u raw pages, %zu bytes\n",
+			 banks, records, p->vfl_snapshot_size);
+	else
+		dev_warn(p->dev, "partial read-only VFL snapshot retained: %u raw pages, %zu bytes\n",
+			 records, p->vfl_snapshot_size);
+	memzero_explicit(pagebuf, SFTL_PAGE_SIZE + SFTL_META_PAGE);
+	kfree(pagebuf);
+	return 0;
+}
+
+/* NAND RESET is specified to return PPN power state 0x0180 to low power. */
+static int ppn_diag_restore_low_power(struct apple_ppn *p)
+{
+	u8 id[8], *params;
+	unsigned int n;
+	int ret = 0;
+
+	for (n = 0; n < NBUS; n++) {
+		int r = nand_reset(&p->bus[n]);
+
+		dev_info(p->dev, "bus %u NAND RESET 0xff after diagnostic: ret=%d\n", n, r);
+		if (r && !ret)
+			ret = r;
+		msleep(WAIT_RESET_MS);
+		p->bus[n].if_ctrl = IF_CTRL_LOW_POWER;
+		bus_soft_reset(&p->bus[n]);
+	}
+	if (ret)
+		return ret;
+
+	params = kmalloc(512, GFP_KERNEL);
+	if (!params)
+		return -ENOMEM;
+	for (n = 0; n < NBUS; n++) {
+		struct apple_ppn_geo geo = {};
+
+		ret = read_id(&p->bus[n], id);
+		if (ret || memcmp(id, "PPN\x01\x05\x05", 6)) {
+			dev_err(p->dev, "bus %u low-power reset verification ID failed: ret=%d id=%8ph\n",
+				n, ret, id);
+			ret = ret ? ret : -ENODEV;
+			break;
+		}
+		ret = read_params(&p->bus[n], params);
+		if (!ret)
+			ret = check_params(p->dev, params, &geo);
+		if (!ret && !ppn_030800p_geometry(&geo, NCAU_MAX, 2))
+			ret = -ENODEV;
+		if (ret) {
+			dev_err(p->dev, "bus %u low-power reset verification geometry failed: %d\n", n, ret);
+			break;
+		}
+		dev_info(p->dev, "bus %u post-reset PPN ID/geometry verified in low-power mode\n", n);
+	}
+	kfree(params);
+	if (!ret)
+		p->diag_transition_attempted = false;
+	return ret;
+}
+
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+static void ppn_page_stream_result(struct apple_ppn *p, u8 op,
+				   unsigned int bank, unsigned int block,
+				   unsigned int page, u8 status, int ret,
+				   u32 payload_len, bool valid)
+{
+	u8 *h = p->diag_page_response;
+
+	memset(h, 0, PPN_PAGE_STREAM_HEADER_SIZE);
+	memcpy(h, "PPNG", 4);
+	h[4] = 1;
+	h[5] = op;
+	h[6] = bank;
+	h[7] = status;
+	put_unaligned_le16(block, h + 8);
+	put_unaligned_le16(page, h + 10);
+	put_unaligned_le32((u32)ret, h + 12);
+	put_unaligned_le32(payload_len, h + 16);
+	put_unaligned_le32(p->diag_page_reads, h + 20);
+	h[24] = valid ? 1 : 0;
+	p->diag_page_response_len = PPN_PAGE_STREAM_HEADER_SIZE + payload_len;
+}
+
+static void ppn_page_stream_timeout(struct work_struct *work)
+{
+	struct apple_ppn *p = container_of(to_delayed_work(work),
+						  struct apple_ppn,
+						  diag_page_timeout_work);
+	int ret = 0;
+
+	mutex_lock(&p->lock);
+	if (p->diag_page_stream_active && !p->gone) {
+		dev_warn(p->dev, "read-only page stream idle timeout; issuing NAND RESET and verifying low-power mode\n");
+		ret = ppn_diag_restore_low_power(p);
+		if (ret) {
+			dev_err(p->dev, "idle timeout could not verify low-power mode: %d\n", ret);
+			mod_delayed_work(system_wq, &p->diag_page_timeout_work,
+					 msecs_to_jiffies(PPN_PAGE_STREAM_IDLE_MS));
+		} else {
+			p->diag_page_stream_active = false;
+		}
+	}
+	mutex_unlock(&p->lock);
+}
+#endif
+
+int apple_ppn_read_page(struct apple_ppn *p, unsigned int bank, unsigned int block,
+			unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
+{
+	return -EPERM;
+}
+EXPORT_SYMBOL_GPL(apple_ppn_read_page);
+#else
+#ifndef CONFIG_APPLE_PPN_DISCOVERY_ONLY
 int apple_ppn_read_page(struct apple_ppn *p, unsigned int bank, unsigned int block,
 			unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
 {
@@ -934,6 +1314,11 @@ int apple_ppn_read_page(struct apple_ppn *p, unsigned int bank, unsigned int blo
 	mutex_lock(&p->lock);
 	if (p->gone) {
 		ret = -ENODEV;
+		goto out;
+	}
+	if (p->geo.caus == NCAU_MAX &&
+	    (!allow_8bank_async || !p->geo.read_supported)) {
+		ret = -EPERM;
 		goto out;
 	}
 	for (attempt = 0; attempt < 2; attempt++) {
@@ -955,8 +1340,17 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_ppn_read_page);
+#else
+int apple_ppn_read_page(struct apple_ppn *p, unsigned int bank, unsigned int block,
+			unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
+{
+	return -EPERM;
+}
+EXPORT_SYMBOL_GPL(apple_ppn_read_page);
+#endif
+#endif /* CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC */
 
-#ifdef SFTL_NO_WRITE
+#if defined(SFTL_NO_WRITE) || defined(CONFIG_APPLE_PPN_DISCOVERY_ONLY)
 /* The read-only build carries no program or erase sequence at all. */
 int apple_ppn_erase(struct apple_ppn *p, unsigned int bank, unsigned int block)
 {
@@ -977,8 +1371,7 @@ int apple_ppn_erase(struct apple_ppn *p, unsigned int bank, unsigned int block)
 	u8 st;
 	int ret;
 
-	if (!allow_write || !p->geo.supported ||
-	    !ppn_write_block_allowed(&p->geo, bank, block))
+	if (!allow_write || !p->geo.write_supported)
 		return -EPERM;
 	if (inject_erase_now()) {
 		dev_warn(p->dev, "erase bank %u block %u: injected failure\n", bank, block);
@@ -1051,13 +1444,10 @@ int apple_ppn_program(struct apple_ppn *p, const struct sftl_prog *pages, unsign
 	ktime_t started[NBUS] = { 0, 0 };
 	int ret = 0;
 
-	if (!allow_write || !p->geo.supported)
+	if (!allow_write || !p->geo.write_supported)
 		return -EPERM;
-	for (i = 0; i < n; i++) {
-		if (!ppn_write_block_allowed(&p->geo, pages[i].bank, pages[i].block))
-			return -EPERM;
+	for (i = 0; i < n; i++)
 		count[pages[i].bank & 1]++;
-	}
 
 	mutex_lock(&p->lock);
 	if (p->gone) {
@@ -1152,13 +1542,18 @@ EXPORT_SYMBOL_GPL(apple_ppn_program);
 
 bool apple_ppn_write_allowed(struct apple_ppn *p)
 {
-	return allow_write && p->geo.supported;
+#if defined(SFTL_NO_WRITE) || defined(CONFIG_APPLE_PPN_DISCOVERY_ONLY)
+	return false;
+#else
+	return allow_write && p->geo.write_supported;
+#endif
 }
 EXPORT_SYMBOL_GPL(apple_ppn_write_allowed);
 
 void apple_ppn_geometry(struct apple_ppn *p, struct apple_ppn_geo *geo)
 {
 	*geo = p->geo;
+	geo->banks = NBUS * p->geo.caus;
 }
 EXPORT_SYMBOL_GPL(apple_ppn_geometry);
 
@@ -1198,6 +1593,24 @@ static int apple_ppn_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	p->dev = dev;
 	mutex_init(&p->lock);
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	INIT_DELAYED_WORK(&p->diag_page_timeout_work, ppn_page_stream_timeout);
+	if (allow_readonly_page_stream && !allow_readonly_metadata) {
+		dev_err(dev, "page stream requires apple_ppn.allow_readonly_metadata=1\n");
+		return -EINVAL;
+	}
+	if (allow_readonly_page_stream) {
+		p->diag_page_scratch = devm_kmalloc(dev,
+						    SFTL_PAGE_SIZE + SFTL_META_PAGE,
+						    GFP_KERNEL);
+		p->diag_page_response = devm_kmalloc(dev,
+						     PPN_PAGE_STREAM_HEADER_SIZE +
+						     SFTL_PAGE_SIZE + SFTL_META_PAGE,
+						     GFP_KERNEL);
+		if (!p->diag_page_scratch || !p->diag_page_response)
+			return -ENOMEM;
+	}
+#endif
 	/*
 	 * Claim both register windows, so nothing else maps them while the
 	 * driver owns the controller: another driver's request fails, and with
@@ -1214,15 +1627,64 @@ static int apple_ppn_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	ret = ppn_bringup(p);
-	if (ret)
+	if (ret) {
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+		if (p->diag_transition_attempted) {
+			int restore = ppn_diag_restore_low_power(p);
+
+			if (restore)
+				dev_err(dev, "failed to restore low-power NAND mode after setup error: %d\n",
+					restore);
+		}
+#endif
 		return ret;
+	}
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	if (p->diag_transition_attempted) {
+		int read_ret = allow_readonly_metadata ?
+			ppn_vfl_snapshot_capture(p) : ppn_array_read_once_diag(p);
+		int restore = 0;
+
+		if (read_ret || !allow_readonly_page_stream)
+			restore = ppn_diag_restore_low_power(p);
+
+		if (read_ret)
+			dev_err(dev, "one-shot NAND read-only diagnostic stopped: %d\n", read_ret);
+		if (restore)
+			dev_err(dev, "low-power NAND restore/verification failed: %d\n", restore);
+		if (read_ret || restore) {
+			kvfree(p->vfl_snapshot);
+			p->vfl_snapshot = NULL;
+			p->vfl_snapshot_size = 0;
+			return read_ret ? read_ret : restore;
+		}
+		if (allow_readonly_page_stream) {
+			p->diag_page_stream_active = true;
+			mod_delayed_work(system_wq, &p->diag_page_timeout_work,
+					 msecs_to_jiffies(PPN_PAGE_STREAM_IDLE_MS));
+			dev_info(dev, "bounded read-only page stream active (OOB<=%u, full<=%u; idle RESET after %u ms)\n",
+				 PPN_PAGE_STREAM_MAX_OOB_READS,
+				 PPN_PAGE_STREAM_MAX_FULL_READS,
+				 PPN_PAGE_STREAM_IDLE_MS);
+		} else {
+			dev_info(dev, "one-shot read-only diagnostic complete; RESET returned both buses to verified low-power mode\n");
+		}
+	}
+#endif
 
 	mutex_lock(&ppn_global_lock);
 	ppn_singleton = p;
 	mutex_unlock(&ppn_global_lock);
 	platform_set_drvdata(pdev, p);
-	dev_info(dev, "PPN controller ready (PIO%s)\n",
-		 allow_write ? ", program/erase enabled" : ", read-only");
+#ifdef CONFIG_APPLE_PPN_DISCOVERY_ONLY
+	dev_info(dev, "PPN controller discovery-only ready (SET_FEATURE and array access compiled out)\n");
+#else
+	if (p->geo.caus == NCAU_MAX && !ppn_8bank_async_enabled())
+		dev_info(dev, "PPN controller discovery ready (8-bank data reads gated)\n");
+	else
+		dev_info(dev, "PPN controller ready (PIO%s)\n",
+			 apple_ppn_write_allowed(p) ? ", program/erase enabled" : ", read-only");
+#endif
 	return 0;
 }
 
@@ -1230,13 +1692,215 @@ static void apple_ppn_remove(struct platform_device *pdev)
 {
 	struct apple_ppn *p = platform_get_drvdata(pdev);
 
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	cancel_delayed_work_sync(&p->diag_page_timeout_work);
+#endif
 	mutex_lock(&ppn_global_lock);
 	ppn_singleton = NULL;
 	mutex_unlock(&ppn_global_lock);
 	mutex_lock(&p->lock);
 	p->gone = true;
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	if (p->diag_page_stream_active) {
+		int ret = ppn_diag_restore_low_power(p);
+
+		if (ret)
+			dev_err(p->dev, "remove could not verify low-power NAND mode: %d\n", ret);
+		p->diag_page_stream_active = false;
+	}
+#endif
 	mutex_unlock(&p->lock);
+	kvfree(p->vfl_snapshot);
+	p->vfl_snapshot = NULL;
+	p->vfl_snapshot_size = 0;
 }
+
+static ssize_t bad_block_bitmap_read(struct file *file, struct kobject *kobj,
+				     struct bin_attribute *attr, char *buf,
+				     loff_t off, size_t count)
+{
+	struct apple_ppn *p = dev_get_drvdata(kobj_to_dev(kobj));
+	size_t size = NBUS * p->geo.caus * DIV_ROUND_UP(p->geo.blocks, 8);
+
+	if (!p->bbt_valid)
+		return -EAGAIN;
+	return memory_read_from_buffer(buf, count, &off, p->bad_block_bitmap, size);
+}
+static BIN_ATTR_RO(bad_block_bitmap, 0);
+
+static ssize_t vfl_snapshot_read(struct file *file, struct kobject *kobj,
+				 struct bin_attribute *attr, char *buf,
+				 loff_t off, size_t count)
+{
+	struct apple_ppn *p = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (!p->vfl_snapshot || !p->vfl_snapshot_size)
+		return -EAGAIN;
+	return memory_read_from_buffer(buf, count, &off, p->vfl_snapshot,
+				       p->vfl_snapshot_size);
+}
+static BIN_ATTR_RO(vfl_snapshot, 0);
+
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+static ssize_t readonly_page_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct apple_ppn *p = dev_get_drvdata(dev);
+	unsigned int bank = 0, block = 0, page = 0;
+	char mode = 0;
+	int consumed = 0, parsed, ret = 0;
+	u8 status = 0xff;
+	u32 payload_len = 0;
+	bool valid = false;
+
+	if (!count || count > 64)
+		return -EINVAL;
+	if (!allow_readonly_page_stream || !allow_readonly_metadata ||
+	    !p->diag_page_response || !p->diag_page_scratch)
+		return -EPERM;
+	if (sysfs_streq(buf, "F")) {
+		mutex_lock(&p->lock);
+		if (!p->diag_page_stream_active)
+			ret = -ESHUTDOWN;
+		else
+			ret = ppn_diag_restore_low_power(p);
+		if (!ret)
+			p->diag_page_stream_active = false;
+		ppn_page_stream_result(p, PPN_PAGE_STREAM_OP_FINISH, 0, 0, 0,
+				       status, ret, 0, !ret);
+		mutex_unlock(&p->lock);
+		cancel_delayed_work(&p->diag_page_timeout_work);
+		return count;
+	}
+	parsed = sscanf(buf, "R %u %u %u %c %n", &bank, &block, &page,
+			&mode, &consumed);
+	if (parsed != 4 || consumed < 0 ||
+	    (mode != 'O' && mode != 'F'))
+		return -EINVAL;
+	while (consumed < count && isspace((unsigned char)buf[consumed]))
+		consumed++;
+	if (consumed != count)
+		return -EINVAL;
+
+	mutex_lock(&p->lock);
+	if (p->gone || !p->diag_page_stream_active) {
+		ret = -ESHUTDOWN;
+		goto response;
+	}
+	if (!ppn_030800p_geometry(&p->geo, NCAU_MAX, 2) ||
+	    !p->geo.read_supported) {
+		ret = -ENODEV;
+		goto response;
+	}
+	if (bank >= NBUS * NCAU_MAX || block >= p->geo.blocks - 4 ||
+	    page >= p->geo.mlc_pages) {
+		ret = -ERANGE;
+		goto response;
+	}
+	if (p->diag_page_reads >= PPN_PAGE_STREAM_MAX_OOB_READS +
+					 PPN_PAGE_STREAM_MAX_FULL_READS ||
+	    (mode == 'O' && p->diag_page_oob_reads >=
+					 PPN_PAGE_STREAM_MAX_OOB_READS) ||
+	    (mode == 'F' && p->diag_page_full_reads >=
+					 PPN_PAGE_STREAM_MAX_FULL_READS)) {
+		ret = -EDQUOT;
+		goto response;
+	}
+	p->diag_page_reads++;
+	if (mode == 'O')
+		p->diag_page_oob_reads++;
+	else
+		p->diag_page_full_reads++;
+	if (mode == 'F') {
+		ret = read_page_once(p, bank, block, page, false,
+				     p->diag_page_response + PPN_PAGE_STREAM_HEADER_SIZE,
+				     p->diag_page_response + PPN_PAGE_STREAM_HEADER_SIZE +
+					     SFTL_PAGE_SIZE, &status);
+	} else {
+		ret = read_page_once(p, bank, block, page, false,
+				     p->diag_page_scratch,
+				     p->diag_page_scratch + SFTL_PAGE_SIZE, &status);
+		if (!ret && !(status & ST_GENERAL_ERR))
+			memcpy(p->diag_page_response + PPN_PAGE_STREAM_HEADER_SIZE,
+			       p->diag_page_scratch + SFTL_PAGE_SIZE,
+			       SFTL_META_PAGE);
+	}
+	valid = !ret && !(status & ST_GENERAL_ERR);
+	if (!valid && !ret)
+		ret = -EIO;
+	if (valid)
+		payload_len = mode == 'O' ? SFTL_META_PAGE :
+			SFTL_PAGE_SIZE + SFTL_META_PAGE;
+	memzero_explicit(p->diag_page_scratch,
+			 SFTL_PAGE_SIZE + SFTL_META_PAGE);
+	if ((p->diag_page_reads & 0xff) == 0)
+		dev_info(p->dev, "read-only stream progress: %u pages (%u OOB, %u full)\n",
+			 p->diag_page_reads, p->diag_page_oob_reads,
+			 p->diag_page_full_reads);
+response:
+	ppn_page_stream_result(p, mode == 'F' ? PPN_PAGE_STREAM_OP_FULL :
+				       PPN_PAGE_STREAM_OP_OOB, bank, block, page,
+			       status, ret, payload_len, valid);
+	if (p->diag_page_stream_active)
+		mod_delayed_work(system_wq, &p->diag_page_timeout_work,
+				 msecs_to_jiffies(PPN_PAGE_STREAM_IDLE_MS));
+	mutex_unlock(&p->lock);
+	return count;
+}
+static DEVICE_ATTR_WO(readonly_page);
+
+static ssize_t readonly_page_result_read(struct file *file,
+					 struct kobject *kobj,
+					 struct bin_attribute *attr,
+					 char *buf, loff_t off, size_t count)
+{
+	struct apple_ppn *p = dev_get_drvdata(kobj_to_dev(kobj));
+	ssize_t ret;
+
+	mutex_lock(&p->lock);
+	if (!p->diag_page_response_len)
+		ret = -EAGAIN;
+	else
+		ret = memory_read_from_buffer(buf, count, &off,
+					      p->diag_page_response,
+					      p->diag_page_response_len);
+	mutex_unlock(&p->lock);
+	return ret;
+}
+
+static struct bin_attribute bin_attr_readonly_page_result = {
+	.attr = { .name = "readonly_page_result", .mode = 0400 },
+	.size = PPN_PAGE_STREAM_HEADER_SIZE + SFTL_PAGE_SIZE + SFTL_META_PAGE,
+	.read = readonly_page_result_read,
+};
+
+static struct attribute *apple_ppn_attrs[] = {
+	&dev_attr_readonly_page.attr,
+	NULL,
+};
+#endif
+
+static struct bin_attribute *apple_ppn_bin_attrs[] = {
+	&bin_attr_bad_block_bitmap,
+	&bin_attr_vfl_snapshot,
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	&bin_attr_readonly_page_result,
+#endif
+	NULL,
+};
+
+static const struct attribute_group apple_ppn_group = {
+#ifdef CONFIG_APPLE_PPN_ARRAY_READ_DIAGNOSTIC
+	.attrs = apple_ppn_attrs,
+#endif
+	.bin_attrs = apple_ppn_bin_attrs,
+};
+
+static const struct attribute_group *apple_ppn_groups[] = {
+	&apple_ppn_group,
+	NULL,
+};
 
 static const struct of_device_id apple_ppn_of_match[] = {
 	{ .compatible = "apple,s5l8942-ppn" },
@@ -1251,6 +1915,7 @@ static struct platform_driver apple_ppn_driver = {
 	.driver = {
 		.name = "apple-ppn",
 		.of_match_table = apple_ppn_of_match,
+		.dev_groups = apple_ppn_groups,
 	},
 };
 module_platform_driver(apple_ppn_driver);

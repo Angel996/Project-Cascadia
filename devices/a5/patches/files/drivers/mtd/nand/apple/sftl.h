@@ -27,43 +27,40 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
 
-#define SFTL_MAX_BANKS		8u
-#define SFTL_BANKS		(sftl_geo.banks)
+#define SFTL_BANKS		4 /* Default profile for existing four-bank media. */
+#define SFTL_MAX_BANKS		8 /* Two buses, up to four CAUs per bus. */
 #define SFTL_LBA_SIZE		4096u
 #define SFTL_LBAS_PER_PAGE	4u
 #define SFTL_PAGE_SIZE		16384u
 #define SFTL_META_LBA		16u
 #define SFTL_META_PAGE		(SFTL_META_LBA * SFTL_LBAS_PER_PAGE)
-#define SFTL_BTOC_MAX_LBAS	32u	/* an eight-bank SB has at most 8192 VBAs */
-#define SFTL_BTOC_MAX_ENTRIES	(SFTL_BTOC_MAX_LBAS * SFTL_LBA_SIZE / 16u)
+#define SFTL_HIDDEN_LBAS	16u /* Reserved mapping tail present on P105 media. */
 
 /*
- * The package's geometry and the FTL layout iOS uses on it.  The known
- * profiles are PPN 1.5.5 packages on the iPad mini 1:
+ * The package's geometry and the FTL layout iOS uses on it.  The 030800P
+ * four-bank values are proven on the first 16 GB iPad; a second 32 GB capture
+ * reports 2084 superblocks across eight banks; its VFL and context map are
+ * validated from real captures, while replay and logical reads remain to be
+ * verified:
  *
  *   040472P_HYNIX_B_   1064 blocks x 256 pages, 1055 SBs of 4096 LBAs (the reference)
- *   030800P            2088 blocks x 128 pages, 2079 SBs of 2048 LBAs
- *   040471P_SNDSK_19   1056 blocks x 256 pages, 1047 SBs of 4096 LBAs (read-only)
- *   040471P_SNDSK_19   1056 blocks x 256 pages, 1052 SBs of 8192 LBAs (eight banks, 32 GB)
+ *   030800P (4-bank)   2088 blocks x 128 pages, 2079 SBs of 2048 LBAs
+ *   030800P (8-bank)   2088 blocks x 128 pages, 2084 SBs
  *
  * Everything below follows from blocks, pages and the superblock count; the
- * tree minimum and padding and one word of the signature block are as found
- * on media.
- * sftl_geo_select() sets the profile before sftl_init(); the superblock count
- * differs between units of one package, and sftl_load_vfl() replaces the
- * profile's with the VFL header's (sftl_geo_set_num_sb()).
+ * tree minimum and one word of the signature block are as found on media.
+ * sftl_geo_select_banks() sets the profile before sftl_init().
  */
 struct sftl_geo {
 	const char *name;
+	u32 banks;		/* active CAUs across both buses */
 	u32 blocks;		/* per bank */
-	u32 banks;		/* two buses x CAUs per bus: 4 or 8 */
 	u32 mlc_pages, slc_pages;
 	u32 lbas_per_sb;	/* banks x MLC pages x LBAs per page */
 	u32 num_sb;		/* superblocks 0 .. num_sb-1 (VFL header) */
 	u32 total_lbas;		/* reported + 16 hidden */
 	u32 vfl_a, vfl_b;	/* VFL context blocks of every bank */
-	u32 tree_min;		/* tree LBAs of the smallest context iOS writes: the reader's minimum */
-	u32 tree_pad;		/* tree LBAs the writer pads a context to (iOS reads it) */
+	u32 tree_min;		/* tree LBAs of the smallest context iOS writes */
 	u32 sig_word12;		/* signature block, u32 at 128 + 4 * 12 */
 	/* context layout, in LBAs: base, stats, SB array, user seqs, read counts */
 	u32 sec_lbas[5];
@@ -71,14 +68,16 @@ struct sftl_geo {
 };
 
 extern struct sftl_geo sftl_geo;
-int sftl_geo_select(u32 blocks, u32 mlc_pages, u32 slc_pages, u32 caus);
-int sftl_geo_set_num_sb(u32 num_sb);
+int sftl_geo_select(u32 blocks, u32 mlc_pages, u32 slc_pages);
+int sftl_geo_select_banks(u32 blocks, u32 mlc_pages, u32 slc_pages,
+		  u32 banks);
+struct sftl;
+int sftl_set_capacity_from_vfl(struct sftl *fs);
 
 /* Upper bounds over the known packages, for arrays sized at build time. */
 #define SFTL_MAX_BLOCKS		2088u
 #define SFTL_MAX_PAGES		256u
-/* Superblocks lie below the two VFL blocks at the end of each bank. */
-#define SFTL_MAX_SB		(SFTL_MAX_BLOCKS - 2)
+#define SFTL_MAX_SB		2084u
 #define SFTL_MAX_CTX_TREE_VBA	32u
 
 #define SFTL_BLOCKS		(sftl_geo.blocks)
@@ -88,7 +87,6 @@ int sftl_geo_set_num_sb(u32 num_sb);
 #define SFTL_NUM_SB		(sftl_geo.num_sb)
 #define SFTL_TOTAL_LBAS		(sftl_geo.total_lbas)
 #define SFTL_TREE_LBAS		(sftl_geo.tree_min)
-#define SFTL_TREE_PAD		(sftl_geo.tree_pad)
 #define SFTL_CTX_TREE_VBA	(sftl_geo.ctx_tree_vba)
 #define SFTL_CTX_LBAS		(SFTL_CTX_TREE_VBA + SFTL_TREE_LBAS)	/* fixed part + smallest tree */
 #define SFTL_CTX_PAGES		(SFTL_CTX_LBAS / SFTL_LBAS_PER_PAGE)
@@ -99,8 +97,8 @@ int sftl_geo_set_num_sb(u32 num_sb);
 #define SFTL_TREE_MAX_LBAS	512u
 #define SFTL_CTX_MAX_PAGES	((SFTL_MAX_CTX_TREE_VBA + SFTL_TREE_MAX_LBAS) / SFTL_LBAS_PER_PAGE)
 
-/* The tree's "no mapping" VBA follows the package's VBA address width. */
-#define SFTL_UNMAPPED		(SFTL_BANKS == 8 ? 0xffffffu : 0x7fffffu)
+/* In-memory no-mapping VBA; serialization uses the profile-width sentinel. */
+#define SFTL_UNMAPPED		0x7fffffu
 
 /* LBA tokens in BTOC entries and metadata. */
 #define SFTL_TOKEN_PAD		0xffff0000u
@@ -273,12 +271,16 @@ struct sftl_writer {
 struct sftl {
 	const struct sftl_ops *ops;
 	void *hw;
+	u32 banks;			/* active CAUs selected from the detected profile */
 
 	/* VFL */
 	u16 *usage[SFTL_MAX_BANKS];
 	u32 reported_lbas;
 	u32 vfl_block;
 	u32 vfl_log_pages;
+	u32 vfl_bank;
+	u32 vfl_sequence;
+	u32 vfl_copies_validated;
 	struct sftl_sb_shape shape[SFTL_MAX_SB];
 	u32 sig_bank, sig_block;
 
@@ -335,7 +337,7 @@ struct sftl_part {
 	char name[36];
 	u64 start, end, attrs;
 	u32 nlbas;
-	u32 chunk_lbas;		/* derived from the LwVM media size */
+	u32 chunk_lbas;
 	u16 chunk[SFTL_LWVM_CHUNKS];	/* logical chunk -> physical chunk */
 	u32 nchunks;
 };
@@ -343,7 +345,6 @@ struct sftl_part {
 struct sftl_lwvm {
 	u32 nparts;
 	u64 media_size;
-	u32 chunk_lbas;		/* derived from the media size */
 	struct sftl_part part[SFTL_MAX_PARTS];
 };
 
@@ -401,7 +402,9 @@ static inline u32 sftl_sb_of(u32 vba)
 /* The superblock's capacity in VBAs. */
 static inline u32 sftl_capacity(const struct sftl *fs, u32 sb)
 {
-	return (u32)fs->shape[sb].width * (SFTL_LBAS_PER_SB / SFTL_BANKS);
+	if (!fs->banks)
+		return 0;
+	return (u32)fs->shape[sb].width * (SFTL_LBAS_PER_SB / fs->banks);
 }
 
 /*
@@ -419,7 +422,8 @@ static inline bool sftl_locate(const struct sftl *fs, u32 vba, u32 *bank,
 	if (sb >= SFTL_NUM_SB)
 		return false;
 	sh = &fs->shape[sb];
-	if (!sh->width || o >= (u32)sh->width * (SFTL_LBAS_PER_SB / SFTL_BANKS))
+	if (!fs->banks || !sh->width || sh->width > fs->banks ||
+	    o >= (u32)sh->width * (SFTL_LBAS_PER_SB / fs->banks))
 		return false;
 	row = o / SFTL_LBAS_PER_PAGE;
 	*slot = o % SFTL_LBAS_PER_PAGE;
@@ -495,6 +499,7 @@ int sftl_erase_spare(struct sftl *fs, u32 sb);
 /* sftl_lwvm.c */
 u32 sftl_crc32(const u8 *p, u32 len);
 int sftl_lwvm_parse(const u8 *hdr, const u8 *backup, struct sftl_lwvm *out);
+u32 sftl_lwvm_backup_lba(u64 media_size);
 int sftl_lwvm_load(struct sftl *fs, struct sftl_lwvm *out);
 int sftl_part_lba(const struct sftl_part *p, u32 rel_lba, u32 *lba);
 

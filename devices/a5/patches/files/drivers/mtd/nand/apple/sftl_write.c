@@ -56,7 +56,7 @@ static u32 spare_count(struct sftl *fs, bool four_banks)
 		if (!fs->shape[sb].width || sb == fs->wr->fr.sb || erase_pending(fs, sb) ||
 		    sb_bad(fs, sb))
 			continue;
-		if (four_banks && fs->shape[sb].width != SFTL_BANKS)
+		if (four_banks && fs->shape[sb].width != fs->banks)
 			continue;
 		n++;
 	}
@@ -104,7 +104,7 @@ static int take_spare(struct sftl *fs, bool four_banks)
 			if (!fs->shape[sb].width || sb == fs->wr->fr.sb ||
 			    erase_pending(fs, sb) || sb_bad(fs, sb))
 				continue;
-			if (four_banks && fs->shape[sb].width != SFTL_BANKS)
+			if (four_banks && fs->shape[sb].width != fs->banks)
 				continue;
 			if (fs->wr->fenced && sb != fs->wr->fence_sb)
 				continue;
@@ -145,9 +145,7 @@ static int open_frontier(struct sftl *fs)
 
 static u32 nb_for_entries(u32 entries)
 {
-	/* One zero-count terminator follows the used entries. */
-	return ((entries + 1 + SFTL_PAGE_SIZE / 16 - 1) /
-		(SFTL_PAGE_SIZE / 16)) * SFTL_LBAS_PER_PAGE;
+	return entries + 1 <= SFTL_PAGE_SIZE / 16 ? 4 : 8;
 }
 
 /* Would a page with up to 4 more entries still fit? */
@@ -155,7 +153,7 @@ static bool frontier_has_room(const struct sftl_frontier *fr)
 {
 	u32 ents = fr->nent + SFTL_LBAS_PER_PAGE;
 
-	if (ents + 1 > SFTL_BTOC_MAX_ENTRIES)
+	if (ents + 1 > 2 * SFTL_PAGE_SIZE / 16)
 		return false;
 	return fr->next + SFTL_LBAS_PER_PAGE <= fr->capacity - nb_for_entries(ents);
 }
@@ -213,7 +211,7 @@ static u64 take_weave(struct sftl *fs)
 }
 
 /* Start a page at the frontier; returns the batch index. */
-static unsigned int page_begin(struct sftl *fs)
+static int page_begin(struct sftl *fs, unsigned int *page_idx)
 {
 	struct sftl_writer *w = fs->wr;
 	unsigned int idx = w->npages;
@@ -221,7 +219,8 @@ static unsigned int page_begin(struct sftl *fs)
 	u32 vba = sftl_vba(w->fr.sb, w->fr.next);
 	u32 bank, page, slot;
 
-	sftl_locate(fs, vba, &bank, &page, &slot);
+	if (!sftl_locate(fs, vba, &bank, &page, &slot))
+		return -EINVAL;
 	p->bank = (u8)bank;
 	p->slc = false;
 	p->block = (u16)w->fr.sb;
@@ -229,7 +228,8 @@ static unsigned int page_begin(struct sftl *fs)
 	p->data = w->pool + idx * SFTL_PAGE_SIZE;
 	p->meta = w->meta_pool + idx * SFTL_META_PAGE;
 	w->npages++;
-	return idx;
+	*page_idx = idx;
+	return 0;
 }
 
 /* Fill slot of the current page.  src == NULL with lba == PAD writes zeros. */
@@ -274,8 +274,8 @@ static int frontier_close(struct sftl *fs)
 {
 	struct sftl_writer *w = fs->wr;
 	struct sftl_frontier *fr = &w->fr;
-	struct sftl_prog prog[SFTL_BTOC_MAX_LBAS / SFTL_LBAS_PER_PAGE];
-	u8 metas[SFTL_BTOC_MAX_LBAS * SFTL_META_LBA];
+	struct sftl_prog prog[2];
+	u8 metas[2 * SFTL_META_PAGE];
 	u32 nb, i, np, sb = fr->sb;
 	int ret;
 
@@ -303,7 +303,9 @@ static int frontier_close(struct sftl *fs)
 			if (ret)
 				return ret;
 		}
-		idx = page_begin(fs);
+		ret = page_begin(fs, &idx);
+		if (ret)
+			return ret;
 		for (s = 0; s < SFTL_LBAS_PER_PAGE; s++)
 			slot_fill(fs, idx, s, SFTL_TOKEN_PAD, NULL, SFTL_MT_USER, 0, false);
 	}
@@ -331,8 +333,9 @@ static int frontier_close(struct sftl *fs)
 	for (i = 0; i < np; i++) {
 		u32 bank, page, slot;
 
-		sftl_locate(fs, sftl_vba(sb, fr->capacity - nb + i * SFTL_LBAS_PER_PAGE),
-			    &bank, &page, &slot);
+		if (!sftl_locate(fs, sftl_vba(sb, fr->capacity - nb + i * SFTL_LBAS_PER_PAGE),
+				 &bank, &page, &slot))
+			return -EINVAL;
 		prog[i].bank = (u8)bank;
 		prog[i].slc = false;
 		prog[i].block = (u16)sb;
@@ -493,17 +496,17 @@ int sftl_context_write(struct sftl *fs, u32 sb)
 	u32 i, nlbas = 0, np;
 	int ret;
 
-	if (fs->shape[sb].width != SFTL_BANKS)
+	if (fs->shape[sb].width != fs->banks)
 		return -EINVAL;
 	ret = sftl_ctx_build(fs, sb, weave, w->ctx_pages, metas, &nlbas);
 	if (ret)
 		return fail_wedge(fs, "context build", ret);
 	np = nlbas / SFTL_LBAS_PER_PAGE;
 	for (i = 0; i < np; i++) {
-		prog[i].bank = fs->shape[sb].bank[i % SFTL_BANKS];
+		prog[i].bank = fs->shape[sb].bank[i % fs->banks];
 		prog[i].slc = false;
 		prog[i].block = (u16)sb;
-		prog[i].page = (u16)(i / SFTL_BANKS);
+		prog[i].page = (u16)(i / fs->banks);
 		prog[i].data = w->ctx_pages + i * SFTL_PAGE_SIZE;
 		prog[i].meta = metas + i * SFTL_META_PAGE;
 	}
@@ -608,7 +611,7 @@ static int commit(struct sftl *fs)
 
 	fs->n_ctx = 0;
 	fs->ctx_list[fs->n_ctx++] = new_sb;
-	if (keep != new_sb && fs->rec[keep].type == SFTL_SB_CONTEXT)
+	if (keep < SFTL_NUM_SB && keep != new_sb && fs->rec[keep].type == SFTL_SB_CONTEXT)
 		fs->ctx_list[fs->n_ctx++] = keep;
 	fs->ctx_sb = new_sb;
 	fs->replayed = false;
@@ -648,7 +651,7 @@ int sftl_writer_fence(struct sftl *fs, u32 sb, bool allow_commit)
 	if (!w)
 		return -EROFS;
 	if (sb >= SFTL_NUM_SB || fs->rec[sb].type != SFTL_SB_ERASED ||
-	    fs->shape[sb].width != SFTL_BANKS || w->fr.sb != SFTL_UNMAPPED)
+	    fs->shape[sb].width != fs->banks || w->fr.sb != SFTL_UNMAPPED)
 		return -EINVAL;
 	w->fenced = true;
 	w->fence_commit = allow_commit;
@@ -693,7 +696,9 @@ static int gc_move(struct sftl *fs, const u32 *list, u32 n)
 		ret = ensure_room(fs);
 		if (ret)
 			return ret;
-		idx = page_begin(fs);
+		ret = page_begin(fs, &idx);
+		if (ret)
+			return ret;
 		for (s = 0; s < SFTL_LBAS_PER_PAGE; s++) {
 			u32 lba;
 
@@ -776,7 +781,9 @@ static int frontier_fail(struct sftl *fs, const char *what, int err)
 		ret = ensure_room(fs);
 		if (ret)
 			goto out;
-		idx = page_begin(fs);
+		ret = page_begin(fs, &idx);
+		if (ret)
+			goto out;
 		for (s = 0; s < SFTL_LBAS_PER_PAGE; s++) {
 			const u8 *m = rm + (i + s) * SFTL_META_LBA;
 
@@ -943,7 +950,9 @@ int sftl_write(struct sftl *fs, u32 lba, u32 count, const u8 *src)
 		ret = ensure_room(fs);
 		if (ret)
 			return ret;
-		idx = page_begin(fs);
+		ret = page_begin(fs, &idx);
+		if (ret)
+			return ret;
 		for (s = 0; s < SFTL_LBAS_PER_PAGE; s++) {
 			u32 l = base + s;
 
@@ -1049,7 +1058,10 @@ int sftl_writer_start(struct sftl *fs, unsigned int verify_every)
 	u32 sb;
 	int ret;
 
-	if (fs->sig_bank >= SFTL_BANKS) {
+	/* Core supports only the preserved 4/8-bank profiles; hardware write gates are separate. */
+	if (fs->banks != SFTL_BANKS && fs->banks != SFTL_MAX_BANKS)
+		return -EOPNOTSUPP;
+	if (fs->sig_bank >= fs->banks) {
 		sftl_err("no signature block in the VFL");
 		return -EINVAL;
 	}
@@ -1091,9 +1103,9 @@ int sftl_writer_start(struct sftl *fs, unsigned int verify_every)
 	w->meta_pool = sftl_alloc(SFTL_BATCH_PAGES * SFTL_META_PAGE);
 	w->pend_lba = sftl_alloc(SFTL_BATCH_PAGES * SFTL_LBAS_PER_PAGE * sizeof(u32));
 	w->pend_vba = sftl_alloc(SFTL_BATCH_PAGES * SFTL_LBAS_PER_PAGE * sizeof(u32));
-	w->entries = sftl_alloc(SFTL_BTOC_MAX_ENTRIES * sizeof(*w->entries));
+	w->entries = sftl_alloc(2 * SFTL_PAGE_SIZE / 16 * sizeof(*w->entries));
 	w->check_data = sftl_alloc(SFTL_PAGE_SIZE);
-	w->btoc_img = sftl_alloc(SFTL_BTOC_MAX_LBAS * SFTL_LBA_SIZE);
+	w->btoc_img = sftl_alloc(2 * SFTL_PAGE_SIZE);
 	w->ctx_pages = sftl_alloc(SFTL_CTX_MAX_PAGES * (SFTL_PAGE_SIZE + SFTL_META_PAGE));
 	w->ctx_prog = sftl_alloc(SFTL_CTX_MAX_PAGES * sizeof(*w->ctx_prog));
 	w->gc_list = sftl_alloc(SFTL_MAX_VICTIMS * SFTL_LBAS_PER_SB * sizeof(u32));

@@ -34,15 +34,15 @@
 #define MAX_REQ_LBAS		(SFTL_BATCH_PAGES * SFTL_LBAS_PER_PAGE)
 #define EFFACEABLE_ATTRS	0x3000000000000ull
 
-static bool auto_mount = true;
+static bool auto_mount = false;
 module_param(auto_mount, bool, 0444);
 
 static bool enable_write;
-module_param(enable_write, bool, 0444);
+module_param(enable_write, bool, 0600);
 MODULE_PARM_DESC(enable_write, "Allow the FTL to write");
 
 static char *write_volume = "";
-module_param(write_volume, charp, 0444);
+module_param(write_volume, charp, 0600);
 MODULE_PARM_DESC(write_volume, "Name of the only LwVM volume that may be written");
 
 static bool skip_checkpoint;
@@ -378,9 +378,10 @@ static int ftl_do_mount(void)
 		struct apple_ppn_geo geo;
 
 		apple_ppn_geometry(ppn, &geo);
-		if (sftl_geo_select(geo.blocks, geo.mlc_pages, geo.slc_pages, geo.caus)) {
-			pr_err("apple_ftl: no FTL profile for a package of %u blocks x %u pages: not mounting\n",
-			       geo.blocks, geo.mlc_pages);
+		if (!geo.supported || sftl_geo_select_banks(geo.blocks, geo.mlc_pages,
+							   geo.slc_pages, geo.banks)) {
+			pr_err("apple_ftl: no FTL profile for firmware %16pE, %u blocks x %u pages\n",
+			       geo.firmware, geo.blocks, geo.mlc_pages);
 			apple_ppn_put(ppn);
 			return -ENODEV;
 		}

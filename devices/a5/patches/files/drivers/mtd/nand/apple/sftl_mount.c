@@ -9,7 +9,8 @@
 #define VFL_BLOCK_A		(sftl_geo.vfl_a)
 #define VFL_BLOCK_B		(sftl_geo.vfl_b)
 #define VFL_HDR_SECTION		0xffff
-#define VFL_MAX_LOG		256
+#define VFL_TABLE_BLOCK_A	0x8000u
+#define VFL_TABLE_PAGE_MASK	0x7fffu
 #define CTX_SECTIONS		6
 
 /* Section flags in context order; the tree (4) is last. */
@@ -32,99 +33,59 @@ static u32 sec_lbas(u32 bytes)
  * of 48 LBAs (sections 4, 4, 8, 12, 4, then a 16-LBA tree), signature word
  * 12 = 18; 4000 random LBAs of its tree land on pages naming them.
  */
-int sftl_geo_select(u32 blocks, u32 mlc_pages, u32 slc_pages, u32 caus)
+int sftl_geo_select_banks(u32 blocks, u32 mlc_pages, u32 slc_pages,
+		  u32 banks)
 {
 	struct sftl_geo *g = &sftl_geo;
 
+	if (banks != SFTL_BANKS && banks != SFTL_MAX_BANKS)
+		return -EINVAL;
+	if (banks == SFTL_MAX_BANKS &&
+	    (blocks != 2088 || mlc_pages != 128 || slc_pages != 64))
+		return -ENODEV;
 	memset(g, 0, sizeof(*g));
-	if (blocks == 1064 && mlc_pages == 256 && slc_pages == 128 && caus == 2) {
+	if (blocks == 1064 && mlc_pages == 256 && slc_pages == 128) {
 		g->name = "040472P_HYNIX_B_ 1064x256";
 		g->num_sb = 1055;
 		g->vfl_a = 1062;
 		g->vfl_b = 1063;
-		/*
-		 * iOS writes 32-LBA trees here once the disk is in use, but
-		 * 16-LBA ones on a freshly restored disk (#59: a 40-LBA context
-		 * in sb 188, then sb 344).  The writer keeps 32, which iOS reads.
-		 */
-		g->tree_min = 16;
-		g->tree_pad = 32;
+		g->tree_min = 32;
 		g->sig_word12 = 16;
-	} else if (blocks == 1056 && mlc_pages == 256 && slc_pages == 128 && caus == 2) {
-		/*
-		 * 040471P_SNDSK_19, read off iOS 8.4.1's own media (#58,
-		 * 2026-11-27, a targeted read-only capture, not a full dump):
-		 * VFL blocks 1054/1055, a header of 1047 SBs, iOS's context of
-		 * 40 LBAs (sections 4, 4, 4, 8, 4, then a 16-LBA tree), signature
-		 * word 12 = 16.  Read-only: apple_ppn does not write this package.
-		 */
-		g->name = "040471P_SNDSK_19 1056x256";
-		g->num_sb = 1047;
-		g->vfl_a = 1054;
-		g->vfl_b = 1055;
-		g->tree_min = 16;
-		g->tree_pad = 16;
-		g->sig_word12 = 16;
-	} else if (blocks == 1056 && mlc_pages == 256 && slc_pages == 128 && caus == 4) {
-		/* This iPad's 32 GB SanDisk package: eight bank VFL header captured
-		 * 2026-12-09, 1052 SBs, 7812500 reported LBAs. The 312-LBA
-		 * on-media context has 24 fixed + 288 tree LBAs (259 used).
-		 * Programming this package remains gated in apple_ppn. */
-		g->name = "040471P_SNDSK_19 32GB 1056x256";
-		g->num_sb = 1052;
-		g->vfl_a = 1054;
-		g->vfl_b = 1055;
-		g->tree_min = 16;
-		g->tree_pad = 288;
-		g->sig_word12 = 16;
-	} else if (blocks == 2088 && mlc_pages == 128 && slc_pages == 64 && caus == 2) {
-		g->name = "030800P 2088x128";
-		g->num_sb = 2079;
+	} else if (blocks == 2088 && mlc_pages == 128 && slc_pages == 64) {
+		g->name = banks == SFTL_MAX_BANKS ?
+			"030800P 2088x128 8-bank" : "030800P 2088x128 4-bank";
+		g->num_sb = banks == SFTL_MAX_BANKS ? 2084 : 2079;
 		g->vfl_a = 2086;
 		g->vfl_b = 2087;
 		g->tree_min = 16;
-		g->tree_pad = 16;
 		g->sig_word12 = 18;
 	} else {
 		return -ENODEV;
 	}
+	g->banks = banks;
 	g->blocks = blocks;
-	g->banks = 2 * caus;
 	g->mlc_pages = mlc_pages;
 	g->slc_pages = slc_pages;
-	g->lbas_per_sb = SFTL_BANKS * mlc_pages * SFTL_LBAS_PER_PAGE;
-	g->total_lbas = caus == 4 ? 7812516u : 3906266u;
-	if (g->blocks > SFTL_MAX_BLOCKS || g->mlc_pages > SFTL_MAX_PAGES)
+	g->lbas_per_sb = banks * mlc_pages * SFTL_LBAS_PER_PAGE;
+	/* VFL supplies reported capacity; mount adds the reserved mapping tail. */
+	g->total_lbas = banks == SFTL_BANKS ? 3906266u : 0;
+	g->sec_lbas[0] = SFTL_LBAS_PER_PAGE;			/* base */
+	g->sec_lbas[1] = SFTL_LBAS_PER_PAGE;			/* stats */
+	g->sec_lbas[2] = sec_lbas(g->num_sb * 8);		/* SB array */
+	g->sec_lbas[3] = sec_lbas(g->num_sb * 16);		/* user sequences */
+	g->sec_lbas[4] = sec_lbas(g->num_sb * 4);		/* read counts */
+	g->ctx_tree_vba = g->sec_lbas[0] + g->sec_lbas[1] + g->sec_lbas[2] +
+			  g->sec_lbas[3] + g->sec_lbas[4];
+	if (g->num_sb > SFTL_MAX_SB || g->blocks > SFTL_MAX_BLOCKS ||
+	    g->mlc_pages > SFTL_MAX_PAGES || g->ctx_tree_vba > SFTL_MAX_CTX_TREE_VBA)
 		return -EINVAL;
-	return sftl_geo_set_num_sb(g->num_sb);
+	return 0;
 }
 
-/*
- * The superblock count, and the context layout that follows from it.  The
- * profile's count is what one unit's VFL header said; other units of the
- * same package carry other counts, and the header is what iOS sized its
- * context by, so sftl_load_vfl() sets it from there.
- * Superblock n is block n of every bank, below the VFL blocks.
- */
-int sftl_geo_set_num_sb(u32 num_sb)
+/* Preserve the established first-iPad API and four-bank profile. */
+int sftl_geo_select(u32 blocks, u32 mlc_pages, u32 slc_pages)
 {
-	struct sftl_geo *g = &sftl_geo;
-	struct sftl_geo t = *g;
-
-	if (!num_sb || num_sb > SFTL_MAX_SB || num_sb > g->vfl_a)
-		return -EINVAL;
-	t.num_sb = num_sb;
-	t.sec_lbas[0] = SFTL_LBAS_PER_PAGE;			/* base */
-	t.sec_lbas[1] = SFTL_LBAS_PER_PAGE;			/* stats */
-	t.sec_lbas[2] = sec_lbas(num_sb * 8);			/* SB array */
-	t.sec_lbas[3] = sec_lbas(num_sb * 16);			/* user sequences */
-	t.sec_lbas[4] = sec_lbas(num_sb * 4);			/* read counts */
-	t.ctx_tree_vba = t.sec_lbas[0] + t.sec_lbas[1] + t.sec_lbas[2] +
-			 t.sec_lbas[3] + t.sec_lbas[4];
-	if (t.ctx_tree_vba > SFTL_MAX_CTX_TREE_VBA)
-		return -EINVAL;
-	*g = t;
-	return 0;
+	return sftl_geo_select_banks(blocks, mlc_pages, slc_pages, SFTL_BANKS);
 }
 
 /* LBAs of section idx (0..5, ctx_flag order) in a context with the smallest tree. */
@@ -148,16 +109,19 @@ int sftl_init(struct sftl *fs, const struct sftl_ops *ops, void *hw)
 	unsigned int i;
 
 	memset(fs, 0, sizeof(*fs));
+	fs->banks = sftl_geo.banks;
+	if (!fs->banks || fs->banks > SFTL_MAX_BANKS)
+		return -EINVAL;
 	fs->ops = ops;
 	fs->hw = hw;
-	for (i = 0; i < SFTL_BANKS; i++) {
+	for (i = 0; i < fs->banks; i++) {
 		fs->usage[i] = sftl_alloc(SFTL_BLOCKS * sizeof(u16));
 		if (!fs->usage[i])
 			return -ENOMEM;
 	}
-	fs->rec = sftl_alloc(SFTL_MAX_SB * sizeof(*fs->rec));
-	fs->useq = sftl_alloc(SFTL_MAX_SB * sizeof(*fs->useq));
-	fs->reads = sftl_alloc(SFTL_MAX_SB * sizeof(*fs->reads));
+	fs->rec = sftl_alloc(SFTL_NUM_SB * sizeof(*fs->rec));
+	fs->useq = sftl_alloc(SFTL_NUM_SB * sizeof(*fs->useq));
+	fs->reads = sftl_alloc(SFTL_NUM_SB * sizeof(*fs->reads));
 	fs->stats = sftl_alloc(SFTL_PAGE_SIZE);
 	fs->io_data = sftl_alloc(SFTL_PAGE_SIZE);
 	fs->io_meta = sftl_alloc(SFTL_META_PAGE);
@@ -175,7 +139,7 @@ void sftl_exit(struct sftl *fs)
 {
 	unsigned int i;
 
-	for (i = 0; i < SFTL_BANKS; i++)
+	for (i = 0; i < fs->banks; i++)
 		sftl_free(fs->usage[i]);
 	sftl_free(fs->rec);
 	sftl_free(fs->useq);
@@ -199,143 +163,257 @@ static int read_page(struct sftl *fs, u32 bank, u32 block, u32 page, bool slc,
 	return fs->ops->read_page(fs->hw, bank, block, page, slc, data, meta, st);
 }
 
-/* The VFL log of one bank: position -> (block, page). */
+/* The two SLC blocks of one bank are indexed by physical page. */
 struct vfl_entry {
-	bool present;
+	u32 sequence;
 	u16 section;
-	u8 block_b;
-	u8 page;
+	bool present;
 };
 
-static int vfl_scan_log(struct sftl *fs, u32 bank, struct vfl_entry *log,
-			u32 *max_hdr, u32 *pages_b)
+struct vfl_log {
+	struct vfl_entry entry[2][SFTL_MAX_PAGES];
+	u32 header_block;
+	u32 header_page;
+	u32 pages[2];
+};
+
+static u32 vfl_block(u32 slot)
 {
-	int have_header = 0;
-	u32 k;
-	u32 blk;
+	return slot ? VFL_BLOCK_B : VFL_BLOCK_A;
+}
 
-	*max_hdr = 0;
-	*pages_b = 0;
-	for (blk = 0; blk < 2; blk++) {
-		u32 block = blk ? VFL_BLOCK_B : VFL_BLOCK_A;
+static int vfl_scan_log(struct sftl *fs, u32 bank, struct vfl_log *log,
+		bool allow_non_vfl_partner)
+{
+	bool have_header = false;
+	u32 newest = 0;
+	u32 slot;
 
-		for (k = 0; k < SFTL_SLC_PAGES; k++) {
+	for (slot = 0; slot < 2; slot++) {
+		u32 page;
+
+		for (page = 0; page < SFTL_SLC_PAGES; page++) {
+			struct vfl_entry *entry = &log->entry[slot][page];
 			u8 st;
-			int ret = read_page(fs, bank, block, k, true,
+			int ret = read_page(fs, bank, vfl_block(slot), page, true,
 					    fs->io_data, fs->io_meta, &st);
-			u32 pos, section;
 
 			if (ret)
 				return ret;
 			if (st == SFTL_ST_ERASED)
 				break;
-			if (!status_ok(st) || fs->io_meta[0] != SFTL_MT_VFL)
+			if (!status_ok(st))
 				return -EIO;
-			pos = ~sftl_get32(fs->io_meta + 4);
-			section = sftl_get16(fs->io_meta + 1);
-			if (pos >= VFL_MAX_LOG)
+			if (fs->io_meta[0] != SFTL_MT_VFL) {
+				/*
+				 * On the captured 8-bank package the unused partner block
+				 * can contain ordinary NAND data.  A VFL log starts at
+				 * page zero, so ignore that block only when its first page
+				 * is not VFL; mixed or interrupted logs remain errors.
+				 */
+				if (allow_non_vfl_partner && page == 0)
+					break;
 				return -EIO;
-			log[pos].present = true;
-			log[pos].section = (u16)section;
-			log[pos].block_b = (u8)blk;
-			log[pos].page = (u8)k;
-			if (section == VFL_HDR_SECTION &&
-			    (!have_header || pos > *max_hdr)) {
-				*max_hdr = pos;
-				have_header = 1;
 			}
-			if (blk)
-				*pages_b = k + 1;
+			entry->present = true;
+			entry->section = sftl_get16(fs->io_meta + 1);
+			entry->sequence = ~sftl_get32(fs->io_meta + 4);
+			log->pages[slot] = page + 1;
+			if (entry->section == VFL_HDR_SECTION &&
+			    (!have_header || entry->sequence > newest)) {
+				have_header = true;
+				newest = entry->sequence;
+				log->header_block = slot;
+				log->header_page = page;
+			}
 		}
 	}
 	return have_header ? 0 : -ENOENT;
 }
 
-static int vfl_read_tables(struct sftl *fs, u32 bank, struct vfl_entry *log,
-			   u32 hdr_pos, u32 *num_sb)
+static bool vfl_table_entry_valid(const struct vfl_log *log, u32 slot,
+				  u32 page, u32 section, u32 header_sequence)
 {
+	const struct vfl_entry *entry;
+
+	if (slot > 1 || page >= log->pages[slot])
+		return false;
+	entry = &log->entry[slot][page];
+	return entry->present && entry->section == section &&
+	       entry->sequence < header_sequence;
+}
+
+static int vfl_read_tables(struct sftl *fs, u32 bank,
+			   const struct vfl_log *log,
+			   u16 *usage[SFTL_MAX_BANKS], u32 *reported_lbas)
+{
+	const struct vfl_entry *header = &log->entry[log->header_block][log->header_page];
 	u32 positions[SFTL_MAX_BANKS];
 	u32 n;
 	u8 st;
 	int ret;
 
-	ret = read_page(fs, bank,
-			log[hdr_pos].block_b ? VFL_BLOCK_B : VFL_BLOCK_A,
-			log[hdr_pos].page, true, fs->io_data, fs->io_meta, &st);
+	ret = read_page(fs, bank, vfl_block(log->header_block), log->header_page,
+			true, fs->io_data, fs->io_meta, &st);
 	if (ret)
 		return ret;
-	if (!status_ok(st))
+	if (!status_ok(st) || fs->io_meta[0] != SFTL_MT_VFL ||
+	    sftl_get16(fs->io_meta + 1) != VFL_HDR_SECTION ||
+	    ((~sftl_get32(fs->io_meta + 4)) != header->sequence))
 		return -EIO;
-	/* The superblock count twice (u16 at 12 and 14), up to the VFL blocks. */
-	*num_sb = sftl_get16(fs->io_data + 12);
 	if (sftl_get32(fs->io_data) != 0xffffffffu ||
-	    sftl_get16(fs->io_data + 14) != *num_sb ||
-	    !*num_sb || *num_sb > SFTL_MAX_SB || *num_sb > VFL_BLOCK_A)
+	    sftl_get16(fs->io_data + 12) != SFTL_NUM_SB)
 		return -EIO;
-	fs->reported_lbas = sftl_get32(fs->io_data + 4);
-	for (n = 0; n < SFTL_BANKS; n++)
+	*reported_lbas = sftl_get32(fs->io_data + 4);
+	if (!fs->banks || fs->banks > SFTL_MAX_BANKS)
+		return -EINVAL;
+	for (n = 0; n < fs->banks; n++)
 		positions[n] = sftl_get32(fs->io_data + 0x200 + 32 * n);
 
-	for (n = 0; n < SFTL_BANKS; n++) {
+	for (n = 0; n < fs->banks; n++) {
 		u32 pos = positions[n];
+		u32 slot;
+		u32 page = pos & VFL_TABLE_PAGE_MASK;
+		const struct vfl_entry *entry;
 		u32 b;
 
-		if (pos >= VFL_MAX_LOG || !log[pos].present ||
-		    log[pos].section != n)
+		/*
+		 * The proven 4-bank format uses bit 15 as the A/B selector.
+		 * On the captured 8-bank package both generations 63 and 73
+		 * point into the block containing their header; bit 15 changes
+		 * across those generations but does not change that physical
+		 * block.  Keep the old 4-bank rule and resolve 8-bank pointers
+		 * relative to the selected header's log block.
+		 */
+		slot = fs->banks == SFTL_MAX_BANKS ? log->header_block :
+			((pos & VFL_TABLE_BLOCK_A) ? 0 : 1);
+		if (pos > 0xffffu ||
+		    !vfl_table_entry_valid(log, slot, page, n, header->sequence))
 			return -EIO;
-		ret = read_page(fs, bank,
-				log[pos].block_b ? VFL_BLOCK_B : VFL_BLOCK_A,
-				log[pos].page, true, fs->io_data, fs->io_meta,
-				&st);
+		entry = &log->entry[slot][page];
+		ret = read_page(fs, bank, vfl_block(slot), page, true,
+				fs->io_data, fs->io_meta, &st);
 		if (ret)
 			return ret;
-		if (!status_ok(st))
+		if (!status_ok(st) || fs->io_meta[0] != SFTL_MT_VFL ||
+		    sftl_get16(fs->io_meta + 1) != n ||
+		    ((~sftl_get32(fs->io_meta + 4)) != entry->sequence) ||
+		    entry->sequence >= header->sequence)
 			return -EIO;
 		for (b = 0; b < SFTL_BLOCKS; b++)
-			fs->usage[n][b] = sftl_get16(fs->io_data + 2 * b);
+			usage[n][b] = sftl_get16(fs->io_data + 2 * b);
 	}
 	return 0;
 }
 
-int sftl_load_vfl(struct sftl *fs)
+static int sftl_load_vfl_8bank(struct sftl *fs)
 {
-	struct vfl_entry *log;
-	u32 bank, n, sb, num_sb = 0;
-	int ret = -ENOENT;
+	struct vfl_log *log;
+	u16 *candidate[SFTL_MAX_BANKS] = { 0 };
+	u32 best_sequence = 0;
+	bool have_tables = false, have_capacity = false;
+	u32 bank, n;
+	int ret = -ENOMEM;
 
-	log = sftl_alloc(VFL_MAX_LOG * sizeof(*log));
+	log = sftl_alloc(sizeof(*log));
 	if (!log)
 		return -ENOMEM;
-	for (bank = 0; bank < SFTL_BANKS; bank++) {
-		u32 hdr, pages_b;
-
-		memset(log, 0, VFL_MAX_LOG * sizeof(*log));
-		ret = vfl_scan_log(fs, bank, log, &hdr, &pages_b);
-		if (ret)
-			continue;
-		ret = vfl_read_tables(fs, bank, log, hdr, &num_sb);
-		if (ret)
-			continue;
-		fs->vfl_block = pages_b ? VFL_BLOCK_B : VFL_BLOCK_A;
-		fs->vfl_log_pages = pages_b;
-		break;
+	for (n = 0; n < fs->banks; n++) {
+		candidate[n] = sftl_alloc(SFTL_BLOCKS * sizeof(u16));
+		if (!candidate[n])
+			goto out;
 	}
+	fs->vfl_copies_validated = 0;
+	for (bank = 0; bank < fs->banks; bank++) {
+		u32 reported_lbas, sequence;
+		bool usable_capacity;
+
+		memset(log, 0, sizeof(*log));
+		ret = vfl_scan_log(fs, bank, log, true);
+		if (ret)
+			goto out;
+		ret = vfl_read_tables(fs, bank, log, candidate, &reported_lbas);
+		if (ret)
+			goto out;
+		sequence = log->entry[log->header_block][log->header_page].sequence;
+		if (!have_tables) {
+			for (n = 0; n < fs->banks; n++)
+				memcpy(fs->usage[n], candidate[n],
+				       SFTL_BLOCKS * sizeof(u16));
+			have_tables = true;
+		} else {
+			for (n = 0; n < fs->banks; n++) {
+				if (memcmp(fs->usage[n], candidate[n],
+					   SFTL_BLOCKS * sizeof(u16))) {
+					ret = -EIO;
+					goto out;
+				}
+			}
+		}
+		fs->vfl_copies_validated++;
+		usable_capacity = reported_lbas && reported_lbas != 0xffffffffu &&
+			reported_lbas <= SFTL_NUM_SB * SFTL_LBAS_PER_SB;
+		if (usable_capacity &&
+		    (!have_capacity || sequence > best_sequence)) {
+			have_capacity = true;
+			best_sequence = sequence;
+			fs->reported_lbas = reported_lbas;
+			fs->vfl_bank = bank;
+			fs->vfl_sequence = sequence;
+			fs->vfl_block = vfl_block(log->header_block);
+			fs->vfl_log_pages = log->pages[log->header_block];
+		}
+	}
+	ret = have_tables && have_capacity &&
+		fs->vfl_copies_validated == fs->banks ? 0 : -EIO;
+out:
+	for (n = 0; n < SFTL_MAX_BANKS; n++)
+		sftl_free(candidate[n]);
 	sftl_free(log);
+	return ret;
+}
+
+int sftl_load_vfl(struct sftl *fs)
+{
+	struct vfl_log *log;
+	u32 bank, n, sb;
+	int ret = -ENOENT;
+
+	if (!fs->banks || fs->banks > SFTL_MAX_BANKS)
+		return -EINVAL;
+	if (fs->banks == SFTL_MAX_BANKS) {
+		ret = sftl_load_vfl_8bank(fs);
+	} else {
+		log = sftl_alloc(sizeof(*log));
+		if (!log)
+			return -ENOMEM;
+		for (bank = 0; bank < fs->banks; bank++) {
+			memset(log, 0, sizeof(*log));
+			ret = vfl_scan_log(fs, bank, log, false);
+			if (ret)
+				continue;
+			ret = vfl_read_tables(fs, bank, log, fs->usage,
+					     &fs->reported_lbas);
+			if (ret)
+				continue;
+			fs->vfl_block = vfl_block(log->header_block);
+			fs->vfl_log_pages = log->pages[log->header_block];
+			fs->vfl_bank = bank;
+			fs->vfl_sequence =
+				log->entry[log->header_block][log->header_page].sequence;
+			fs->vfl_copies_validated = 1;
+			break;
+		}
+		sftl_free(log);
+	}
 	if (ret)
 		return ret;
-	if (num_sb != SFTL_NUM_SB) {
-		sftl_info("VFL header: %u superblocks (the profile's unit had %u)",
-			  num_sb, SFTL_NUM_SB);
-		ret = sftl_geo_set_num_sb(num_sb);
-		if (ret)
-			return ret;
-	}
-	if (SFTL_BANKS == 8 && SFTL_BLOCKS > 1052)
-		sftl_info("32 GB reserved candidate block 1052: bank 1 usage %#x, bank 7 usage %#x",
-			  fs->usage[1][1052], fs->usage[7][1052]);
+	ret = sftl_set_capacity_from_vfl(fs);
+	if (ret)
+		return ret;
 
-	fs->sig_bank = SFTL_BANKS;
-	for (n = 0; n < SFTL_BANKS; n++) {
+	fs->sig_bank = fs->banks;
+	for (n = 0; n < fs->banks; n++) {
 		u32 b;
 
 		for (b = 0; b < SFTL_BLOCKS; b++) {
@@ -349,10 +427,21 @@ int sftl_load_vfl(struct sftl *fs)
 		struct sftl_sb_shape *sh = &fs->shape[sb];
 
 		sh->width = 0;
-		for (n = 0; n < SFTL_BANKS; n++)
+		for (n = 0; n < fs->banks; n++)
 			if (fs->usage[n][sb] == 0)
 				sh->bank[sh->width++] = (u8)n;
 	}
+	return 0;
+}
+
+/* VFL reports user LBAs; the proven P105 geometry reserves 16 map LBAs. */
+int sftl_set_capacity_from_vfl(struct sftl *fs)
+{
+	if (!fs || !fs->reported_lbas ||
+	    fs->reported_lbas > SFTL_NUM_SB * SFTL_LBAS_PER_SB ||
+	    fs->reported_lbas > 0xffffffffu - SFTL_HIDDEN_LBAS)
+		return -ERANGE;
+	fs->total_lbas = fs->reported_lbas + SFTL_HIDDEN_LBAS;
 	return 0;
 }
 
@@ -397,6 +486,9 @@ static int tree_ingest(struct sftl *fs, const u8 *lba_img, u32 *cursor,
 		       u32 *runs)
 {
 	u32 pos = sftl_get32(lba_img);
+	u32 disk_unmapped = fs->banks == SFTL_MAX_BANKS ?
+		0x00ffffffu : SFTL_UNMAPPED;
+	u32 vba_limit = SFTL_NUM_SB * SFTL_LBAS_PER_SB;
 	u32 i;
 
 	if (sftl_get32(lba_img + 4) != 0xfffffff0u || pos != *cursor)
@@ -408,15 +500,15 @@ static int tree_ingest(struct sftl *fs, const u8 *lba_img, u32 *cursor,
 
 		if (vba == 0xffffffffu)
 			break;
-		if (span == 0 || *cursor + span > fs->total_lbas)
+		if (*cursor > fs->total_lbas || !span ||
+		    span > fs->total_lbas - *cursor)
 			return -EIO;
-		if (vba != SFTL_UNMAPPED &&
-		    (vba >= SFTL_NUM_SB * SFTL_LBAS_PER_SB ||
-		     span > SFTL_NUM_SB * SFTL_LBAS_PER_SB - vba))
+		if (vba != disk_unmapped &&
+		    (vba >= vba_limit || span > vba_limit - vba))
 			return -EIO;
 		for (j = 0; j < span; j++) {
 			int ret = sftl_map_set(&fs->map, *cursor + j,
-					       vba == SFTL_UNMAPPED ?
+					       vba == disk_unmapped ?
 					       SFTL_UNMAPPED : vba + j);
 			if (ret)
 				return ret;
@@ -510,7 +602,10 @@ static int context_try(struct sftl *fs, u32 sb)
 	 * as the metadata continues the section in contexts with a longer one.
 	 */
 	sftl_map_free(&fs->map);
-	fs->total_lbas = SFTL_TOTAL_LBAS;
+	if (!fs->total_lbas) {
+		ret = -EINVAL;
+		goto out;
+	}
 	ret = sftl_map_init(&fs->map, fs->total_lbas);
 	if (ret)
 		goto out;
@@ -520,6 +615,10 @@ static int context_try(struct sftl *fs, u32 sb)
 
 		for (t = 0; t < limit; t++) {
 			const u8 *img;
+
+			/* The minimum tree is fully present in the fixed context pages. */
+			if (ended && t >= SFTL_TREE_LBAS)
+				break;
 
 			if (t < SFTL_TREE_LBAS) {
 				img = pagebuf + (SFTL_CTX_TREE_VBA + t) * SFTL_LBA_SIZE;
@@ -557,26 +656,11 @@ static int context_try(struct sftl *fs, u32 sb)
 		}
 		fs->ctx_lbas = SFTL_CTX_TREE_VBA + t;
 	}
-	if (used > SFTL_TREE_PAD)
+	if (used > SFTL_TREE_LBAS)
 		sftl_warn("context sb %u: tree of %u LBAs, longer than the usual %u",
-			  sb, used, SFTL_TREE_PAD);
-	if (cursor != fs->total_lbas) {
-		/*
-		 * A tree section shorter than this package's usual one (iOS's
-		 * fresh-disk context) is taken only when it maps every LBA;
-		 * otherwise the next older context is tried.
-		 */
-		if (fs->ctx_lbas - SFTL_CTX_TREE_VBA < SFTL_TREE_PAD) {
-			sftl_warn("context sb %u: a %u-LBA tree covers %u LBAs of %u",
-				  sb, fs->ctx_lbas - SFTL_CTX_TREE_VBA, cursor, fs->total_lbas);
-			ret = -EIO;
-			goto out;
-		}
+			  sb, used, SFTL_TREE_LBAS);
+	if (cursor != fs->total_lbas)
 		sftl_info("context sb %u: tree covers %u LBAs of %u", sb, cursor, fs->total_lbas);
-	}
-	if (fs->ctx_lbas - SFTL_CTX_TREE_VBA < SFTL_TREE_PAD)
-		sftl_info("context sb %u: %u LBAs, tree section %u (short)", sb,
-			  fs->ctx_lbas, fs->ctx_lbas - SFTL_CTX_TREE_VBA);
 
 	fs->ctx_sb = sb;
 	fs->ctx_weave = base;
@@ -585,6 +669,8 @@ static int context_try(struct sftl *fs, u32 sb)
 	fs->mapped_before = sftl_map_count_mapped(&fs->map, fs->total_lbas);
 	ret = 0;
 out:
+	if (ret)
+		sftl_warn("context sb %u load failed near record %u: %d", sb, i, ret);
 	sftl_free(pagebuf);
 	return ret;
 }
@@ -634,7 +720,7 @@ bool sftl_sb_closed(struct sftl *fs, u32 sb, u8 *last_meta)
 	return true;
 }
 
-/* Read a BTOC image of nb LBAs into an SFTL_BTOC_MAX_LBAS buffer. */
+/* Read a BTOC image of nb LBAs into img (at most 2 pages). */
 int sftl_read_btoc(struct sftl *fs, u32 sb, u32 *nb, u8 *img)
 {
 	u8 meta[SFTL_META_LBA];
@@ -644,11 +730,8 @@ int sftl_read_btoc(struct sftl *fs, u32 sb, u32 *nb, u8 *img)
 	if (!sftl_sb_closed(fs, sb, meta))
 		return -ENOENT;
 	*nb = sftl_get16(meta + 12);
-	if (!*nb || *nb % SFTL_LBAS_PER_PAGE ||
-	    *nb > SFTL_BTOC_MAX_LBAS || *nb > cap) {
-		sftl_warn("sb %u BTOC has %u LBAs", sb, *nb);
+	if (*nb != 4 && *nb != 8)
 		return -EIO;
-	}
 	for (i = 0; i < *nb; i += SFTL_LBAS_PER_PAGE) {
 		u32 bank, page, slot;
 		u8 st;
@@ -660,10 +743,8 @@ int sftl_read_btoc(struct sftl *fs, u32 sb, u32 *nb, u8 *img)
 				img + i * SFTL_LBA_SIZE, fs->io_meta, &st);
 		if (ret)
 			return ret;
-		if (!status_ok(st)) {
-			sftl_warn("sb %u BTOC page %u status %#x", sb, i / SFTL_LBAS_PER_PAGE, st);
+		if (!status_ok(st))
 			return -EIO;
-		}
 	}
 	return 0;
 }
@@ -788,7 +869,7 @@ static int replay_sb_btoc(struct sftl *fs, struct replay_state *rs, u32 sb,
 	u64 first = fs->probe[sb].first_weave;
 	int ret;
 
-	btoc = sftl_alloc(SFTL_BTOC_MAX_LBAS * SFTL_LBA_SIZE);
+	btoc = sftl_alloc(2 * SFTL_PAGE_SIZE);
 	if (!btoc)
 		return -ENOMEM;
 	ret = sftl_read_btoc(fs, sb, &nb, btoc);

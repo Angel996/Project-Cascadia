@@ -14,6 +14,16 @@ config APPLE_SFTL
 	  Exposes the iOS Swiss FTL and its LwVM volumes as block devices.
 	  Read-only unless enable_write and write_volume are set.
 
+config APPLE_PPN_DISCOVERY_ONLY
+	bool "Disable all NAND array access for controller discovery"
+	depends on APPLE_PPN && !APPLE_SFTL
+	default n
+	help
+	  Build a controller-discovery image that reads only NAND IDs and
+	  parameter pages.  It omits SET_FEATURE, feature-table reads, array
+	  reads, and the FTL; PPN read/program/erase APIs return -EPERM.
+	  Use only for a separately reviewed, RAM-root diagnostic boot.
+
 config APPLE_SFTL_WRITE
 	bool "Program, erase and the FTL writer"
 	depends on APPLE_SFTL
